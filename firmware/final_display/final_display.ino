@@ -5,6 +5,8 @@
 #include <math.h> // Needed for the sin() function
 #include <WiFi.h>
 #include "FirebaseBridge.h"
+#include "SessionLogger.h"
+#include <esp_timer.h>
 
 // --- UART Pin Definitions for STM32 ---
 #define STM_RX_PIN 6 // Connect to STM32 TX
@@ -38,8 +40,12 @@ typedef struct __attribute__((packed)) {
     uint16_t checksum;
 } WaveformPacket_t;
 
+static_assert(sizeof(WaveformPacket_t) == SESSION_PACKET_BYTES,
+              "WaveformPacket_t must remain exactly 4354 bytes");
+
 WaveformPacket_t pkt;
 FirebaseBridge firebaseBridge;
+SessionLogger sessionLogger;
 
 // --- Timing Globals ---
 uint32_t lastUIUpdate = 0;
@@ -174,6 +180,14 @@ void readUART() {
                 }
                 
                 if (sum == pkt.checksum) {
+                    if (sessionLogger.isActive()) {
+                        sessionLogger.submitValidatedPacket(
+                            reinterpret_cast<const uint8_t*>(&pkt),
+                            sizeof(pkt),
+                            pkt.seq,
+                            static_cast<uint64_t>(esp_timer_get_time()));
+                    }
+
                     LiveTelemetrySnapshot snapshot = {
                         pkt.seq,
                         millis(),
@@ -1119,6 +1133,7 @@ void setup(void) {
   my_lcd.init();
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
+  sessionLogger.begin();
   firebaseBridge.begin();
 }
 
@@ -1176,10 +1191,16 @@ void handleInteraction(int16_t x, int16_t y) {
 
         case LOG_SCREEN:
             if (x > 70 && x < 220 && y > 185 && y < 230) {
-                if (!isLogging) { isLogging = true; screenNeedsUpdate = true; }
+                if (!isLogging && sessionLogger.startSession(logIntervals[currentLogIntervalIdx])) {
+                    isLogging = true;
+                    screenNeedsUpdate = true;
+                }
             }
             else if (x > 260 && x < 410 && y > 185 && y < 230) {
-                if (isLogging) { isLogging = false; screenNeedsUpdate = true; }
+                if (isLogging && sessionLogger.stopSession()) {
+                    isLogging = false;
+                    screenNeedsUpdate = true;
+                }
             }
             else if (x > 10 && x < 150 && y > 245 && y < 295) {
                 currentState = MENU_SCREEN;

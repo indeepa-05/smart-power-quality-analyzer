@@ -7,6 +7,10 @@
 
 #include "FirebaseConfig.h"
 
+#ifndef FIREBASE_VERBOSE_LOGGING
+#define FIREBASE_VERBOSE_LOGGING 0
+#endif
+
 #ifndef FIREBASE_INSECURE_TLS_TEST
 #error "Define FIREBASE_INSECURE_TLS_TEST in FirebaseConfig.h"
 #endif
@@ -37,6 +41,11 @@ void configureTls(WiFiClientSecure& client) {
 }
 
 void printHttpStatus(int status) {
+#if !FIREBASE_VERBOSE_LOGGING
+  if (status >= 200 && status < 300) {
+    return;
+  }
+#endif
   Serial.print("Firebase HTTP status: ");
   Serial.println(status);
 }
@@ -120,7 +129,9 @@ bool FirebaseBridge::begin() {
   }
 
   started_ = true;
+#if FIREBASE_VERBOSE_LOGGING
   Serial.println("Firebase worker started");
+#endif
   return true;
 }
 
@@ -215,7 +226,9 @@ bool FirebaseBridge::ensureAuthenticated() {
   authenticated_ = success;
 
   if (success) {
+#if FIREBASE_VERBOSE_LOGGING
     Serial.println("Firebase authentication success");
+#endif
   } else {
     Serial.println("Firebase authentication failure");
   }
@@ -452,7 +465,9 @@ bool FirebaseBridge::publish(
       lastHttpStatus_ < 300;
 
   if (success) {
+#if FIREBASE_VERBOSE_LOGGING
     Serial.println("Firebase telemetry publish success");
+#endif
   } else {
     const String responseBody = http.getString();
 
