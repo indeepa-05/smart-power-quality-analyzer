@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include "FirebaseBridge.h"
 #include "SessionLogger.h"
+#include "SessionStorage.h"
 #include <esp_timer.h>
 
 // --- UART Pin Definitions for STM32 ---
@@ -46,6 +47,7 @@ static_assert(sizeof(WaveformPacket_t) == SESSION_PACKET_BYTES,
 WaveformPacket_t pkt;
 FirebaseBridge firebaseBridge;
 SessionLogger sessionLogger;
+SessionStorage sessionStorage;
 
 // --- Timing Globals ---
 uint32_t lastUIUpdate = 0;
@@ -1133,6 +1135,7 @@ void setup(void) {
   my_lcd.init();
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
+  sessionStorage.begin();
   sessionLogger.begin();
   firebaseBridge.begin();
 }
