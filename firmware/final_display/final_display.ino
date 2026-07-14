@@ -4,6 +4,7 @@
 #include "touch.h"
 #include <math.h> // Needed for the sin() function
 #include <WiFi.h>
+#include "FirebaseBridge.h"
 
 // --- UART Pin Definitions for STM32 ---
 #define STM_RX_PIN 6 // Connect to STM32 TX
@@ -38,6 +39,7 @@ typedef struct __attribute__((packed)) {
 } WaveformPacket_t;
 
 WaveformPacket_t pkt;
+FirebaseBridge firebaseBridge;
 
 // --- Timing Globals ---
 uint32_t lastUIUpdate = 0;
@@ -172,6 +174,27 @@ void readUART() {
                 }
                 
                 if (sum == pkt.checksum) {
+                    LiveTelemetrySnapshot snapshot = {
+                        pkt.seq,
+                        millis(),
+                        pkt.v_rms,
+                        pkt.i_rms,
+                        pkt.frequency,
+                        pkt.power_factor,
+                        pkt.active_power,
+                        pkt.apparent_power,
+                        pkt.reactive_power,
+                        pkt.crest_factor_v,
+                        pkt.crest_factor_i,
+                        pkt.swell_factor,
+                        pkt.thd_v,
+                        pkt.thd_i,
+                        isLogging,
+                        WiFi.status() == WL_CONNECTED,
+                        WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0
+                    };
+                    firebaseBridge.submit(snapshot);
+
                     if (millis() - lastUIUpdate > UI_REFRESH_RATE) {
                         lastUIUpdate = millis();
                         if (currentState == HOME_SCREEN && !screenNeedsUpdate) {
@@ -481,7 +504,7 @@ void drawSplashScreen() {
   
   WiFiManager wm;
   wm.setConnectTimeout(10); 
-  wm.setConfigPortalTimeout(1); 
+  wm.setConfigPortalTimeout(180); 
   isWifiConnected = wm.autoConnect("Analyzer_Setup", "password123");
 
   my_lcd.fillRect(0, 230, 480, 25, IND_BG); 
@@ -1096,6 +1119,7 @@ void setup(void) {
   my_lcd.init();
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
+  firebaseBridge.begin();
 }
 
 // --- Main Touch/Click Handler ---
