@@ -18,4 +18,7 @@
 #define FIREBASE_DEVICE_ID \
   "PQ-3PH-001"
 
+// TEMPORARY DEVELOPMENT TEST ONLY. This disables TLS certificate verification
+// and is unsafe for production. Set to 0 and define FIREBASE_ROOT_CA to a
+// trusted PEM certificate before production use.
 #define FIREBASE_INSECURE_TLS_TEST 1
