@@ -1,0 +1,20 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "devices": {
+      "PQ-3PH-001": {
+        "live": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.uid === 'QUR81xrmojUZu8Y9pJ6sMqKewo23'"
+        },
+
+        "sessions": {
+          ".read": "auth != null",
+          ".write": "auth != null && auth.uid === 'QUR81xrmojUZu8Y9pJ6sMqKewo23'"
+        }
+      }
+    }
+  }
+}
