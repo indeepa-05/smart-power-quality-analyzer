@@ -3,7 +3,7 @@
 #include <Arduino.h>
 
 #ifndef SESSION_STORAGE_DEBUG
-#define SESSION_STORAGE_DEBUG 1
+#define SESSION_STORAGE_DEBUG 0
 #endif
 
 enum class SessionStorageError : uint8_t {

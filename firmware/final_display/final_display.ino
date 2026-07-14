@@ -7,6 +7,7 @@
 #include "FirebaseBridge.h"
 #include "SessionLogger.h"
 #include "SessionStorage.h"
+#include "FlashRecordCodec.h"
 #include <esp_timer.h>
 
 // --- UART Pin Definitions for STM32 ---
@@ -1118,6 +1119,9 @@ void drawFocus() {
 // --- Main Setup ---
 void setup(void) {
   Serial.begin(115200);
+#if FLASH_RECORD_CODEC_SELF_TEST
+  FlashRecordCodec::runSelfTest();
+#endif
   
   pinMode(ENC_A, INPUT_PULLUP);
   pinMode(ENC_B, INPUT_PULLUP);
