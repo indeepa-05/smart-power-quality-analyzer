@@ -43,7 +43,8 @@ bool RamPacketFifo::begin(uint32_t capacity) {
 bool RamPacketFifo::reset() {
   portENTER_CRITICAL(&mux_);
 
-  if (reservationActive_) {
+  if (reservationActive_ || consumerReservationActive_ ||
+      inspectionReservationActive_) {
     portEXIT_CRITICAL(&mux_);
     return false;
   }
@@ -124,6 +125,131 @@ RamPacketFifo::PushResult RamPacketFifo::push(
   return PushResult::ACCEPTED;
 }
 
+RamPacketFifo::ConsumeResult RamPacketFifo::copyOldest(
+    uint8_t* destination,
+    size_t destinationLength,
+    RamPacketRecordMetadata& metadata,
+    ConsumerToken& token) {
+  if (destination == nullptr ||
+      destinationLength != SESSION_PACKET_BYTES) {
+    return ConsumeResult::InvalidArgument;
+  }
+
+  portENTER_CRITICAL(&mux_);
+
+  if (slots_ == nullptr || capacity_ == 0) {
+    portEXIT_CRITICAL(&mux_);
+    return ConsumeResult::InvalidArgument;
+  }
+  if (occupancy_ == 0) {
+    portEXIT_CRITICAL(&mux_);
+    return ConsumeResult::Empty;
+  }
+  if (consumerReservationActive_) {
+    portEXIT_CRITICAL(&mux_);
+    return ConsumeResult::Busy;
+  }
+
+  RamPacketSlot& slot = slots_[readIndex_];
+  if (slot.state != SlotState::PUBLISHED) {
+    portEXIT_CRITICAL(&mux_);
+    return ConsumeResult::Busy;
+  }
+
+  consumerReservationActive_ = true;
+  slot.state = SlotState::CONSUMING;
+  token.slotIndex = readIndex_;
+  token.logicalRecordIndex = slot.logicalRecordIndex;
+  metadata.captureTimestampUs = slot.captureTimestampUs;
+  metadata.logicalRecordIndex = slot.logicalRecordIndex;
+  metadata.stm32Sequence = slot.stm32Sequence;
+  portEXIT_CRITICAL(&mux_);
+
+  memcpy(destination, slot.packetBytes, SESSION_PACKET_BYTES);
+
+  portENTER_CRITICAL(&mux_);
+  const bool unchanged =
+      consumerReservationActive_ && token.slotIndex == readIndex_ &&
+      slot.state == SlotState::CONSUMING &&
+      slot.logicalRecordIndex == token.logicalRecordIndex;
+  if (!unchanged) {
+    if (slot.state == SlotState::CONSUMING) {
+      slot.state = SlotState::PUBLISHED;
+    }
+    consumerReservationActive_ = false;
+  }
+  portEXIT_CRITICAL(&mux_);
+
+  return unchanged ? ConsumeResult::Copied : ConsumeResult::Changed;
+}
+
+bool RamPacketFifo::commitOldest(const ConsumerToken& token) {
+  portENTER_CRITICAL(&mux_);
+
+  if (!consumerReservationActive_ || occupancy_ == 0 ||
+      token.slotIndex != readIndex_) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  RamPacketSlot& slot = slots_[readIndex_];
+  if (slot.state != SlotState::CONSUMING ||
+      slot.logicalRecordIndex != token.logicalRecordIndex) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  slot.state = SlotState::EMPTY;
+  readIndex_ = (readIndex_ + 1U) % capacity_;
+  --occupancy_;
+  consumerReservationActive_ = false;
+  portEXIT_CRITICAL(&mux_);
+  return true;
+}
+
+bool RamPacketFifo::cancelOldest(const ConsumerToken& token) {
+  portENTER_CRITICAL(&mux_);
+
+  if (!consumerReservationActive_ || occupancy_ == 0 ||
+      token.slotIndex != readIndex_) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  RamPacketSlot& slot = slots_[readIndex_];
+  if (slot.state != SlotState::CONSUMING ||
+      slot.logicalRecordIndex != token.logicalRecordIndex) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  slot.state = SlotState::PUBLISHED;
+  consumerReservationActive_ = false;
+  portEXIT_CRITICAL(&mux_);
+  return true;
+}
+
+bool RamPacketFifo::recoverOldestLease() {
+  portENTER_CRITICAL(&mux_);
+
+  if (!consumerReservationActive_ || slots_ == nullptr ||
+      occupancy_ == 0U || capacity_ == 0U) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  RamPacketSlot& slot = slots_[readIndex_];
+  if (slot.state != SlotState::CONSUMING) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  slot.state = SlotState::PUBLISHED;
+  consumerReservationActive_ = false;
+  portEXIT_CRITICAL(&mux_);
+  return true;
+}
+
 RamPacketFifo::Status RamPacketFifo::getStatus() const {
   Status status{};
   portENTER_CRITICAL(&mux_);
@@ -134,51 +260,27 @@ RamPacketFifo::Status RamPacketFifo::getStatus() const {
   return status;
 }
 
-bool RamPacketFifo::locatePublishedSlot(
+bool RamPacketFifo::getRecordMetadata(
     uint32_t ordinal,
-    uint32_t& slotIndex,
-    uint64_t& logicalRecordIndex) const {
+    RamPacketRecordMetadata& metadata) const {
   portENTER_CRITICAL(&mux_);
-
-  if (slots_ == nullptr || ordinal >= occupancy_) {
+  if (slots_ == nullptr || capacity_ == 0U || ordinal >= occupancy_) {
     portEXIT_CRITICAL(&mux_);
     return false;
   }
 
-  slotIndex = (readIndex_ + ordinal) % capacity_;
+  const uint32_t slotIndex = (readIndex_ + ordinal) % capacity_;
   const RamPacketSlot& slot = slots_[slotIndex];
-
   if (slot.state != SlotState::PUBLISHED) {
     portEXIT_CRITICAL(&mux_);
     return false;
   }
 
-  logicalRecordIndex = slot.logicalRecordIndex;
-  portEXIT_CRITICAL(&mux_);
-  return true;
-}
-
-bool RamPacketFifo::getRecordMetadata(
-    uint32_t ordinal,
-    RamPacketRecordMetadata& metadata) const {
-  uint32_t slotIndex = 0;
-  uint64_t logicalRecordIndex = 0;
-
-  if (!locatePublishedSlot(ordinal, slotIndex, logicalRecordIndex)) {
-    return false;
-  }
-
-  const RamPacketSlot& slot = slots_[slotIndex];
   metadata.captureTimestampUs = slot.captureTimestampUs;
   metadata.logicalRecordIndex = slot.logicalRecordIndex;
   metadata.stm32Sequence = slot.stm32Sequence;
-
-  portENTER_CRITICAL(&mux_);
-  const bool unchanged =
-      slot.state == SlotState::PUBLISHED &&
-      slot.logicalRecordIndex == logicalRecordIndex;
   portEXIT_CRITICAL(&mux_);
-  return unchanged;
+  return true;
 }
 
 bool RamPacketFifo::copyPacketBytes(
@@ -190,20 +292,36 @@ bool RamPacketFifo::copyPacketBytes(
     return false;
   }
 
-  uint32_t slotIndex = 0;
-  uint64_t logicalRecordIndex = 0;
-
-  if (!locatePublishedSlot(ordinal, slotIndex, logicalRecordIndex)) {
+  portENTER_CRITICAL(&mux_);
+  if (slots_ == nullptr || capacity_ == 0U || ordinal >= occupancy_ ||
+      inspectionReservationActive_) {
+    portEXIT_CRITICAL(&mux_);
     return false;
   }
 
-  const RamPacketSlot& slot = slots_[slotIndex];
+  const uint32_t slotIndex = (readIndex_ + ordinal) % capacity_;
+  RamPacketSlot& slot = slots_[slotIndex];
+  if (slot.state != SlotState::PUBLISHED) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  const uint64_t logicalRecordIndex = slot.logicalRecordIndex;
+  slot.state = SlotState::INSPECTING;
+  inspectionReservationActive_ = true;
+  portEXIT_CRITICAL(&mux_);
+
   memcpy(destination, slot.packetBytes, SESSION_PACKET_BYTES);
 
   portENTER_CRITICAL(&mux_);
   const bool unchanged =
-      slot.state == SlotState::PUBLISHED &&
+      inspectionReservationActive_ &&
+      slot.state == SlotState::INSPECTING &&
       slot.logicalRecordIndex == logicalRecordIndex;
+  if (slot.state == SlotState::INSPECTING) {
+    slot.state = SlotState::PUBLISHED;
+  }
+  inspectionReservationActive_ = false;
   portEXIT_CRITICAL(&mux_);
   return unchanged;
 }
@@ -216,21 +334,37 @@ bool RamPacketFifo::packetBytesEqual(
     return false;
   }
 
-  uint32_t slotIndex = 0;
-  uint64_t logicalRecordIndex = 0;
-
-  if (!locatePublishedSlot(ordinal, slotIndex, logicalRecordIndex)) {
+  portENTER_CRITICAL(&mux_);
+  if (slots_ == nullptr || capacity_ == 0U || ordinal >= occupancy_ ||
+      inspectionReservationActive_) {
+    portEXIT_CRITICAL(&mux_);
     return false;
   }
 
-  const RamPacketSlot& slot = slots_[slotIndex];
+  const uint32_t slotIndex = (readIndex_ + ordinal) % capacity_;
+  RamPacketSlot& slot = slots_[slotIndex];
+  if (slot.state != SlotState::PUBLISHED) {
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+
+  const uint64_t logicalRecordIndex = slot.logicalRecordIndex;
+  slot.state = SlotState::INSPECTING;
+  inspectionReservationActive_ = true;
+  portEXIT_CRITICAL(&mux_);
+
   const bool equal =
       memcmp(slot.packetBytes, expected, SESSION_PACKET_BYTES) == 0;
 
   portENTER_CRITICAL(&mux_);
   const bool unchanged =
-      slot.state == SlotState::PUBLISHED &&
+      inspectionReservationActive_ &&
+      slot.state == SlotState::INSPECTING &&
       slot.logicalRecordIndex == logicalRecordIndex;
+  if (slot.state == SlotState::INSPECTING) {
+    slot.state = SlotState::PUBLISHED;
+  }
+  inspectionReservationActive_ = false;
   portEXIT_CRITICAL(&mux_);
   return equal && unchanged;
 }
@@ -247,6 +381,8 @@ void RamPacketFifo::release() {
   occupancy_ = 0;
   highWaterMark_ = 0;
   reservationActive_ = false;
+  consumerReservationActive_ = false;
+  inspectionReservationActive_ = false;
   portEXIT_CRITICAL(&mux_);
 
   if (slots != nullptr) {
