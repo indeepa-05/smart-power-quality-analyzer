@@ -3,6 +3,7 @@
 #include <esp32-hal-psram.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 
 namespace {
 
@@ -13,7 +14,7 @@ constexpr uint32_t kEarlyFlushPercent = 80U;
 constexpr uint32_t kEarlyFlushOccupancy =
     (SESSION_FIFO_CAPACITY * kEarlyFlushPercent) / 100U;
 constexpr uint16_t kStm32PacketFormatVersion = 1U;
-constexpr uint16_t kStage2cRecordFlags = 0U;
+constexpr uint16_t kStage3RecordFlags = 0U;
 constexpr uint32_t kWorkerNotification = 1U;
 
 static_assert(kEarlyFlushOccupancy == 560U,
@@ -26,6 +27,12 @@ void printUint64(uint64_t value) {
   Serial.printf("%llu", static_cast<unsigned long long>(value));
 }
 #endif
+
+uint32_t boundedBatch(uint32_t occupancy) {
+  return occupancy < kRecordsPerWorkerBatch
+             ? occupancy
+             : kRecordsPerWorkerBatch;
+}
 
 }  // namespace
 
@@ -42,7 +49,7 @@ bool SessionLogger::begin(SessionStorage& storage) {
   if (!storage.isAvailable()) {
     portENTER_CRITICAL(&mux_);
     state_ = SessionLoggerState::Error;
-    lastError_ = SessionLoggerError::STORAGE_NOT_AVAILABLE;
+    lastError_ = SessionLoggerError::StorageNotAvailable;
     portEXIT_CRITICAL(&mux_);
     Serial.println("Session logger error: pqlog storage is unavailable");
     return false;
@@ -56,7 +63,7 @@ bool SessionLogger::begin(SessionStorage& storage) {
   if (!psramAvailable) {
     portENTER_CRITICAL(&mux_);
     state_ = SessionLoggerState::Error;
-    lastError_ = SessionLoggerError::PSRAM_NOT_AVAILABLE;
+    lastError_ = SessionLoggerError::PsramNotAvailable;
     portEXIT_CRITICAL(&mux_);
     Serial.println("Session logger error: PSRAM is unavailable");
     return false;
@@ -65,7 +72,7 @@ bool SessionLogger::begin(SessionStorage& storage) {
   if (!fifo_.begin(SESSION_FIFO_CAPACITY)) {
     portENTER_CRITICAL(&mux_);
     state_ = SessionLoggerState::Error;
-    lastError_ = SessionLoggerError::PSRAM_ALLOCATION_FAILED;
+    lastError_ = SessionLoggerError::PsramAllocationFailed;
     portEXIT_CRITICAL(&mux_);
     Serial.println("Session logger error: PSRAM FIFO allocation failed");
     return false;
@@ -83,7 +90,7 @@ bool SessionLogger::begin(SessionStorage& storage) {
     releaseWorkerBuffers();
     portENTER_CRITICAL(&mux_);
     state_ = SessionLoggerState::Error;
-    lastError_ = SessionLoggerError::WORKER_BUFFER_ALLOCATION_FAILED;
+    lastError_ = SessionLoggerError::WorkerBufferAllocationFailed;
     portEXIT_CRITICAL(&mux_);
     Serial.println("Session logger error: storage worker buffer allocation failed");
     return false;
@@ -97,9 +104,9 @@ bool SessionLogger::begin(SessionStorage& storage) {
   portENTER_CRITICAL(&mux_);
   clearSessionCountersLocked();
   bootId_ = bootId;
-  state_ = SessionLoggerState::Idle;
-  lastError_ = SessionLoggerError::NONE;
+  lastError_ = SessionLoggerError::None;
   portEXIT_CRITICAL(&mux_);
+  synchronizeRecoveredState(storage.getStatus());
 
   BaseType_t workerCore = tskNO_AFFINITY;
 #if !CONFIG_FREERTOS_UNICORE
@@ -120,7 +127,7 @@ bool SessionLogger::begin(SessionStorage& storage) {
     releaseWorkerBuffers();
     portENTER_CRITICAL(&mux_);
     state_ = SessionLoggerState::Error;
-    lastError_ = SessionLoggerError::WORKER_TASK_CREATION_FAILED;
+    lastError_ = SessionLoggerError::WorkerTaskCreationFailed;
     portEXIT_CRITICAL(&mux_);
     Serial.println("Session logger error: storage worker creation failed");
     return false;
@@ -143,60 +150,47 @@ bool SessionLogger::begin(SessionStorage& storage) {
 
 bool SessionLogger::startSession(uint32_t flushIntervalSeconds) {
   if (!isSupportedInterval(flushIntervalSeconds)) {
-    setError(SessionLoggerError::INVALID_INTERVAL);
+    setError(SessionLoggerError::InvalidInterval);
     return false;
   }
 
   portENTER_CRITICAL(&mux_);
-  const bool canStart = initialized_ && storage_ != nullptr &&
-      (state_ == SessionLoggerState::Idle ||
-       state_ == SessionLoggerState::StoppedStored ||
-       state_ == SessionLoggerState::StorageFull);
+  const bool canRequest = initialized_ && storage_ != nullptr &&
+                          state_ == SessionLoggerState::Idle;
   portEXIT_CRITICAL(&mux_);
-
-  if (!canStart) {
-    setError(SessionLoggerError::INVALID_STATE);
+  if (!canRequest) {
+    setError(SessionLoggerError::InvalidState);
     return false;
   }
   if (!storage_->isAvailable()) {
-    setError(SessionLoggerError::STORAGE_NOT_AVAILABLE);
+    setError(SessionLoggerError::StorageNotAvailable);
     return false;
   }
-
-  // Starting a new Stage 2C session explicitly discards any retained RAM
-  // records from the prior stopped/full session. Flash is not touched here.
+  if (!storage_->canStartNewSession()) {
+    setError(SessionLoggerError::InvalidState);
+    return false;
+  }
   if (!fifo_.reset()) {
-    setError(SessionLoggerError::FIFO_BUSY);
-    return false;
-  }
-
-  const SessionStorageError prepareResult =
-      storage_->prepareNewSession();
-  if (prepareResult != SessionStorageError::None) {
-    setError(SessionLoggerError::STORAGE_PREPARE_FAILED);
+    setError(SessionLoggerError::FifoBusy);
     return false;
   }
 
   portENTER_CRITICAL(&mux_);
+  if (state_ != SessionLoggerState::Idle) {
+    lastError_ = SessionLoggerError::InvalidState;
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
   clearSessionCountersLocked();
-  sessionId_ = nextSessionId_++;
   selectedIntervalSeconds_ = flushIntervalSeconds;
-  nextFlushDeadlineMs_ =
-      millis() + flushIntervalSeconds * 1000U;
-  state_ = SessionLoggerState::Active;
+  state_ = SessionLoggerState::Starting;
   stopDrainComplete_ = false;
+  stoppingMetadataCommitted_ = false;
+  flushCycleActive_ = false;
   earlyFlushNotified_ = false;
-  lastError_ = SessionLoggerError::NONE;
+  lastError_ = SessionLoggerError::None;
   portEXIT_CRITICAL(&mux_);
-
   notifyWorker();
-
-#if SESSION_LOGGER_DEBUG
-  Serial.print("Session logger started append-only session ");
-  printUint64(sessionId_);
-  Serial.printf(" with flush interval %u seconds\n",
-                static_cast<unsigned>(flushIntervalSeconds));
-#endif
   return true;
 }
 
@@ -205,40 +199,43 @@ bool SessionLogger::submitValidatedPacket(
     size_t packetLength,
     uint32_t stm32Sequence,
     uint64_t captureTimestampUs) {
+  uint64_t logicalRecordIndex = 0U;
+
   portENTER_CRITICAL(&mux_);
-
-  if (state_ == SessionLoggerState::StorageFull ||
-      state_ == SessionLoggerState::ErrorIncomplete) {
-    // These packets were not offered while ACTIVE, but count them as dropped
-    // so post-terminal data loss remains visible without changing the
-    // historical meaning of validPacketsOffered.
-    ++droppedPacketCount_;
-    lastError_ = state_ == SessionLoggerState::StorageFull
-                     ? SessionLoggerError::STORAGE_FULL
-                     : lastError_;
-    portEXIT_CRITICAL(&mux_);
-    return false;
-  }
-
   if (state_ != SessionLoggerState::Active) {
     portEXIT_CRITICAL(&mux_);
     return false;
   }
   if (packetBytes == nullptr) {
-    lastError_ = SessionLoggerError::NULL_PACKET;
+    lastError_ = SessionLoggerError::NullPacket;
     portEXIT_CRITICAL(&mux_);
     return false;
   }
   if (packetLength != SESSION_PACKET_BYTES) {
     ++invalidLengthRejectionCount_;
-    lastError_ = SessionLoggerError::INVALID_PACKET_LENGTH;
+    lastError_ = SessionLoggerError::InvalidPacketLength;
     portEXIT_CRITICAL(&mux_);
     return false;
   }
 
   ++validPacketsOffered_;
-  const uint64_t logicalRecordIndex =
-      nextGlobalLogicalRecordIndex_;
+  if (producerInFlight_ != 0U) {
+    ++droppedPacketCount_;
+    lastError_ = SessionLoggerError::FifoBusy;
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+  if (nextGlobalLogicalRecordIndex_ == UINT64_MAX) {
+    ++droppedPacketCount_;
+    state_ = SessionLoggerState::ErrorIncomplete;
+    lastError_ = SessionLoggerError::CounterOverflow;
+    portEXIT_CRITICAL(&mux_);
+    notifyWorker();
+    return false;
+  }
+
+  producerInFlight_ = 1U;
+  logicalRecordIndex = nextGlobalLogicalRecordIndex_;
   portEXIT_CRITICAL(&mux_);
 
   const RamPacketFifo::PushResult result = fifo_.push(
@@ -249,10 +246,8 @@ bool SessionLogger::submitValidatedPacket(
       stm32Sequence);
 
   bool accepted = false;
+  bool notifyStoppingWorker = false;
   portENTER_CRITICAL(&mux_);
-  const bool terminalState =
-      state_ == SessionLoggerState::StorageFull ||
-      state_ == SessionLoggerState::ErrorIncomplete;
   if (result == RamPacketFifo::PushResult::ACCEPTED) {
     ++acceptedPacketCount_;
     ++nextGlobalLogicalRecordIndex_;
@@ -267,21 +262,21 @@ bool SessionLogger::submitValidatedPacket(
     lastLogicalRecordIndex_ = logicalRecordIndex;
   } else if (result == RamPacketFifo::PushResult::FULL) {
     ++droppedPacketCount_;
-    if (!terminalState) {
-      lastError_ = SessionLoggerError::FIFO_FULL;
-    }
+    lastError_ = SessionLoggerError::FifoFull;
   } else if (result == RamPacketFifo::PushResult::BUSY) {
     ++droppedPacketCount_;
-    if (!terminalState) {
-      lastError_ = SessionLoggerError::FIFO_BUSY;
-    }
+    lastError_ = SessionLoggerError::FifoBusy;
   } else {
-    if (!terminalState) {
-      lastError_ = SessionLoggerError::NULL_PACKET;
-    }
+    ++droppedPacketCount_;
+    lastError_ = SessionLoggerError::NullPacket;
   }
+  producerInFlight_ = 0U;
+  notifyStoppingWorker = state_ == SessionLoggerState::Stopping;
   portEXIT_CRITICAL(&mux_);
 
+  if (notifyStoppingWorker) {
+    notifyWorker();
+  }
   if (!accepted) {
     return false;
   }
@@ -290,8 +285,7 @@ bool SessionLogger::submitValidatedPacket(
   if (fifoStatus.occupancy >= kEarlyFlushOccupancy) {
     bool shouldNotify = false;
     portENTER_CRITICAL(&mux_);
-    if (state_ == SessionLoggerState::Active &&
-        !earlyFlushNotified_) {
+    if (state_ == SessionLoggerState::Active && !earlyFlushNotified_) {
       earlyFlushNotified_ = true;
       shouldNotify = true;
     }
@@ -306,44 +300,55 @@ bool SessionLogger::submitValidatedPacket(
 bool SessionLogger::stopSession() {
   portENTER_CRITICAL(&mux_);
   if (state_ != SessionLoggerState::Active) {
-    lastError_ = SessionLoggerError::INVALID_STATE;
+    lastError_ = SessionLoggerError::InvalidState;
     portEXIT_CRITICAL(&mux_);
     return false;
   }
 
-  // Stop accepting immediately. The UI returns now; the worker owns the drain.
   state_ = SessionLoggerState::Stopping;
+  stopDrainComplete_ = false;
+  stoppingMetadataCommitted_ = false;
+  portEXIT_CRITICAL(&mux_);
+  notifyWorker();
+  return true;
+}
+
+bool SessionLogger::clearRetainedSession() {
+  portENTER_CRITICAL(&mux_);
+  const bool canClear = initialized_ && storage_ != nullptr &&
+      state_ != SessionLoggerState::Starting &&
+      state_ != SessionLoggerState::Active &&
+      state_ != SessionLoggerState::Stopping &&
+      state_ != SessionLoggerState::Clearing &&
+      state_ != SessionLoggerState::Rescanning;
+  if (!canClear) {
+    lastError_ = SessionLoggerError::InvalidState;
+    portEXIT_CRITICAL(&mux_);
+    return false;
+  }
+  state_ = SessionLoggerState::Clearing;
   stopDrainComplete_ = false;
   portEXIT_CRITICAL(&mux_);
   notifyWorker();
   return true;
 }
 
-bool SessionLogger::resetStoppedSession() {
+bool SessionLogger::rescanRetainedStorage() {
   portENTER_CRITICAL(&mux_);
-  const bool canReset = initialized_ &&
-      (state_ == SessionLoggerState::StoppedStored ||
-       state_ == SessionLoggerState::StorageFull ||
-       state_ == SessionLoggerState::ErrorIncomplete);
-  portEXIT_CRITICAL(&mux_);
-
-  if (!canReset) {
-    setError(SessionLoggerError::INVALID_STATE);
+  const bool canRescan = initialized_ && storage_ != nullptr &&
+      state_ != SessionLoggerState::Starting &&
+      state_ != SessionLoggerState::Active &&
+      state_ != SessionLoggerState::Stopping &&
+      state_ != SessionLoggerState::Clearing &&
+      state_ != SessionLoggerState::Rescanning;
+  if (!canRescan) {
+    lastError_ = SessionLoggerError::InvalidState;
+    portEXIT_CRITICAL(&mux_);
     return false;
   }
-  if (!fifo_.reset()) {
-    setError(SessionLoggerError::FIFO_BUSY);
-    return false;
-  }
-
-  portENTER_CRITICAL(&mux_);
-  clearSessionCountersLocked();
-  selectedIntervalSeconds_ = 0U;
-  state_ = SessionLoggerState::Idle;
-  stopDrainComplete_ = false;
-  earlyFlushNotified_ = false;
-  lastError_ = SessionLoggerError::NONE;
+  state_ = SessionLoggerState::Rescanning;
   portEXIT_CRITICAL(&mux_);
+  notifyWorker();
   return true;
 }
 
@@ -362,6 +367,7 @@ SessionLoggerStatus SessionLogger::getStatus() const {
   status.psramAvailable = psramAvailable_;
   status.hasRecords = hasRecords_;
   status.state = state_;
+  status.startPending = state_ == SessionLoggerState::Starting;
   status.sessionId = sessionId_;
   status.selectedIntervalSeconds = selectedIntervalSeconds_;
   status.validPacketsOffered = validPacketsOffered_;
@@ -372,6 +378,8 @@ SessionLoggerStatus SessionLogger::getStatus() const {
   status.lastStm32Sequence = lastStm32Sequence_;
   status.firstLogicalRecordIndex = firstLogicalRecordIndex_;
   status.lastLogicalRecordIndex = lastLogicalRecordIndex_;
+  status.nextLogicalRecordIndex = nextGlobalLogicalRecordIndex_;
+  status.producerInFlight = producerInFlight_;
   status.stopDrainComplete = stopDrainComplete_;
   status.lastError = lastError_;
   portEXIT_CRITICAL(&mux_);
@@ -384,26 +392,61 @@ SessionLoggerStatus SessionLogger::getStatus() const {
   if (storage_ != nullptr) {
     const SessionStorageStatus storageStatus = storage_->getStatus();
     status.storageAvailable = storageStatus.available;
-    status.storageFull = storageStatus.storageFull;
+    status.metadataAValid = storageStatus.metadataAValid;
+    status.metadataBValid = storageStatus.metadataBValid;
+    status.selectedMetadataCopy = storageStatus.selectedMetadataCopy;
+    status.selectedMetadataGeneration =
+        storageStatus.selectedMetadataGeneration;
+    status.recoveryPerformed = storageStatus.recoveryPerformed;
+    status.recoveredInterrupted = storageStatus.recoveredInterrupted;
+    status.countersPartial = storageStatus.countersPartial;
+    status.corruptionOrGap = storageStatus.corruptionOrGap;
+    status.storageTruncated = storageStatus.storageTruncated;
+    status.finalized = storageStatus.finalized;
     status.storedRecordCount = storageStatus.storedRecordCount;
+    status.totalStoredRecords = storageStatus.totalStoredRecords;
+    status.retainedRecordCount = storageStatus.retainedRecordCount;
+    status.overwrittenRecordCount = storageStatus.overwrittenRecordCount;
+    if (storageStatus.droppedRecordCount > status.droppedPacketCount) {
+      status.droppedPacketCount = storageStatus.droppedRecordCount;
+    }
     status.unstoredPacketCount =
-        status.acceptedPacketCount >= status.storedRecordCount
-            ? status.acceptedPacketCount - status.storedRecordCount
+        status.acceptedPacketCount >= storageStatus.storedRecordCount
+            ? status.acceptedPacketCount - storageStatus.storedRecordCount
             : 0U;
     status.flashEraseFailureCount =
         storageStatus.flashEraseFailureCount;
     status.flashWriteFailureCount =
         storageStatus.flashWriteFailureCount;
-    status.flashReadFailureCount =
-        storageStatus.flashReadFailureCount;
+    status.flashReadFailureCount = storageStatus.flashReadFailureCount;
     status.codecValidationFailureCount =
-        storageStatus.codecValidationFailureCount;
+        storageStatus.codecValidationFailureCount +
+        storageStatus.metadataValidationFailureCount +
+        storageStatus.segmentValidationFailureCount +
+        storageStatus.recordValidationFailureCount;
     status.currentDataSegment = storageStatus.currentDataSegment;
     status.currentSlotInSegment = storageStatus.currentSlotInSegment;
+    status.oldestPhysicalSegment = storageStatus.oldestPhysicalSegment;
+    status.oldestPhysicalSlot = storageStatus.oldestPhysicalSlot;
+    status.nextSegmentSequence = storageStatus.nextSegmentSequence;
     status.nextPartitionRelativeWriteOffset =
         storageStatus.nextPartitionRelativeWriteOffset;
     status.bytesWritten = storageStatus.bytesWritten;
     status.maximumRecords = storageStatus.maximumRecords;
+    status.firstRetainedLogicalIndex =
+        storageStatus.firstRetainedLogicalIndex;
+    status.lastRetainedLogicalIndex =
+        storageStatus.lastRetainedLogicalIndex;
+    if (storageStatus.retainedRecordCount > 0U) {
+      status.hasRecords = true;
+      status.firstStm32Sequence = storageStatus.firstStm32Sequence;
+      status.lastStm32Sequence = storageStatus.lastStm32Sequence;
+      status.firstLogicalRecordIndex =
+          storageStatus.firstRetainedLogicalIndex;
+      status.lastLogicalRecordIndex =
+          storageStatus.lastRetainedLogicalIndex;
+      status.nextLogicalRecordIndex = storageStatus.nextLogicalRecordIndex;
+    }
   }
   return status;
 }
@@ -446,61 +489,186 @@ void SessionLogger::workerTask() {
     if (state == SessionLoggerState::Active) {
       const int32_t remainingMs =
           static_cast<int32_t>(deadlineMs - millis());
-      if (remainingMs <= 0) {
-        waitTicks = 0;
-      } else {
-        waitTicks = pdMS_TO_TICKS(static_cast<uint32_t>(remainingMs));
-        if (waitTicks == 0) {
-          waitTicks = 1;
-        }
+      waitTicks = remainingMs <= 0
+                      ? 0
+                      : pdMS_TO_TICKS(static_cast<uint32_t>(remainingMs));
+      if (remainingMs > 0 && waitTicks == 0) {
+        waitTicks = 1;
       }
-    } else if (state == SessionLoggerState::Stopping) {
+    } else if (state == SessionLoggerState::Starting ||
+               state == SessionLoggerState::Clearing ||
+               state == SessionLoggerState::Rescanning) {
       waitTicks = 0;
+    } else if (state == SessionLoggerState::Stopping) {
+      uint32_t producerInFlight;
+      bool stoppingCommitted;
+      portENTER_CRITICAL(&mux_);
+      producerInFlight = producerInFlight_;
+      stoppingCommitted = stoppingMetadataCommitted_;
+      portEXIT_CRITICAL(&mux_);
+      const uint32_t occupancy = fifo_.getStatus().occupancy;
+      waitTicks = stoppingCommitted && occupancy == 0U &&
+                          producerInFlight != 0U
+                      ? portMAX_DELAY
+                      : 0;
     }
 
     uint32_t notificationValue = 0U;
-    xTaskNotifyWait(0U,
-                    UINT32_MAX,
-                    &notificationValue,
-                    waitTicks);
+    xTaskNotifyWait(0U, UINT32_MAX, &notificationValue, waitTicks);
 
     portENTER_CRITICAL(&mux_);
     state = state_;
     deadlineMs = nextFlushDeadlineMs_;
     portEXIT_CRITICAL(&mux_);
 
+    if (state == SessionLoggerState::Starting) {
+      handleStartRequest();
+      continue;
+    }
+    if (state == SessionLoggerState::Clearing) {
+      handleClearRequest();
+      continue;
+    }
+    if (state == SessionLoggerState::Rescanning) {
+      handleRescanRequest();
+      continue;
+    }
+
     if (state == SessionLoggerState::Active) {
       const RamPacketFifo::Status fifoStatus = fifo_.getStatus();
       const bool deadlineReached =
           static_cast<int32_t>(millis() - deadlineMs) >= 0;
-      if (!deadlineReached &&
-          fifoStatus.occupancy < kEarlyFlushOccupancy) {
-        continue;
-      }
-
-      if (!drainRecords(fifoStatus.occupancy)) {
-        continue;
-      }
-
+      bool flushCycleActive;
       portENTER_CRITICAL(&mux_);
-      if (state_ == SessionLoggerState::Active) {
-        nextFlushDeadlineMs_ =
-            millis() + selectedIntervalSeconds_ * 1000U;
-        earlyFlushNotified_ = false;
+      flushCycleActive = flushCycleActive_;
+      if (!flushCycleActive &&
+          (deadlineReached ||
+           fifoStatus.occupancy >= kEarlyFlushOccupancy)) {
+        flushCycleActive_ = true;
+        flushCycleActive = true;
       }
       portEXIT_CRITICAL(&mux_);
+
+      if (!flushCycleActive) {
+        continue;
+      }
+      if (fifoStatus.occupancy > 0U &&
+          !drainRecords(boundedBatch(fifoStatus.occupancy))) {
+        continue;
+      }
+
+      if (fifo_.getStatus().occupancy > 0U) {
+        notifyWorker();
+      } else {
+        portENTER_CRITICAL(&mux_);
+        if (state_ == SessionLoggerState::Active) {
+          nextFlushDeadlineMs_ =
+              millis() + selectedIntervalSeconds_ * 1000U;
+          earlyFlushNotified_ = false;
+          flushCycleActive_ = false;
+        }
+        portEXIT_CRITICAL(&mux_);
+      }
       continue;
     }
 
     if (state == SessionLoggerState::Stopping) {
+      bool stoppingCommitted;
+      uint64_t dropped;
+      portENTER_CRITICAL(&mux_);
+      stoppingCommitted = stoppingMetadataCommitted_;
+      dropped = droppedPacketCount_;
+      portEXIT_CRITICAL(&mux_);
+
+      if (!stoppingCommitted) {
+        const SessionStorageError stopResult =
+            storage_->markStopping(dropped);
+        if (stopResult != SessionStorageError::None) {
+          transitionToStorageError(stopResult);
+          continue;
+        }
+        portENTER_CRITICAL(&mux_);
+        if (state_ == SessionLoggerState::Stopping) {
+          stoppingMetadataCommitted_ = true;
+        }
+        portEXIT_CRITICAL(&mux_);
+      }
+
       const RamPacketFifo::Status fifoStatus = fifo_.getStatus();
       if (fifoStatus.occupancy > 0U &&
-          !drainRecords(fifoStatus.occupancy)) {
+          !drainRecords(boundedBatch(fifoStatus.occupancy))) {
+        continue;
+      }
+      if (fifo_.getStatus().occupancy > 0U) {
+        notifyWorker();
         continue;
       }
       finishStopIfDrained();
     }
   }
+}
+
+void SessionLogger::handleStartRequest() {
+  uint32_t interval;
+  uint32_t bootId;
+  portENTER_CRITICAL(&mux_);
+  interval = selectedIntervalSeconds_;
+  bootId = bootId_;
+  portEXIT_CRITICAL(&mux_);
+
+  SessionStorageStartInfo startInfo{};
+  const SessionStorageError result = storage_->startNewSession(
+      interval,
+      bootId,
+      static_cast<uint64_t>(esp_timer_get_time()),
+      startInfo);
+  if (result != SessionStorageError::None) {
+    transitionToStorageError(result);
+    return;
+  }
+
+  portENTER_CRITICAL(&mux_);
+  if (state_ == SessionLoggerState::Starting) {
+    sessionId_ = startInfo.sessionId;
+    nextGlobalLogicalRecordIndex_ = startInfo.firstLogicalRecordIndex;
+    nextFlushDeadlineMs_ = millis() + selectedIntervalSeconds_ * 1000U;
+    state_ = SessionLoggerState::Active;
+    lastError_ = SessionLoggerError::None;
+  }
+  portEXIT_CRITICAL(&mux_);
+}
+
+void SessionLogger::handleClearRequest() {
+  const SessionStorageError result = storage_->clearRetainedSession();
+  if (result != SessionStorageError::None) {
+    transitionToStorageError(result);
+    return;
+  }
+  if (!fifo_.reset()) {
+    portENTER_CRITICAL(&mux_);
+    state_ = SessionLoggerState::ErrorIncomplete;
+    lastError_ = SessionLoggerError::FifoBusy;
+    portEXIT_CRITICAL(&mux_);
+    Serial.println("Session logger error: FIFO could not reset after retained-session clear");
+    return;
+  }
+
+  portENTER_CRITICAL(&mux_);
+  clearSessionCountersLocked();
+  sessionId_ = 0U;
+  selectedIntervalSeconds_ = 0U;
+  stopDrainComplete_ = false;
+  portEXIT_CRITICAL(&mux_);
+  synchronizeRecoveredState(storage_->getStatus());
+}
+
+void SessionLogger::handleRescanRequest() {
+  const SessionStorageError result = storage_->rescanRetainedStorage();
+  if (result != SessionStorageError::None) {
+    transitionToStorageError(result);
+    return;
+  }
+  synchronizeRecoveredState(storage_->getStatus());
 }
 
 bool SessionLogger::drainRecords(uint32_t recordLimit) {
@@ -517,7 +685,7 @@ bool SessionLogger::drainRecords(uint32_t recordLimit) {
       portENTER_CRITICAL(&mux_);
       state_ = SessionLoggerState::ErrorIncomplete;
       stopDrainComplete_ = false;
-      lastError_ = SessionLoggerError::FIFO_CONSUMER_ERROR;
+      lastError_ = SessionLoggerError::FifoConsumerError;
       portEXIT_CRITICAL(&mux_);
       Serial.println("Session logger error: FIFO consumer reservation failed");
       return false;
@@ -538,7 +706,7 @@ bool SessionLogger::drainRecords(uint32_t recordLimit) {
         metadata.captureTimestampUs,
         metadata.stm32Sequence,
         kStm32PacketFormatVersion,
-        kStage2cRecordFlags,
+        kStage3RecordFlags,
         bootId,
         encodedRecordBuffer_,
         FLASH_RECORD_BYTES,
@@ -554,38 +722,27 @@ bool SessionLogger::drainRecords(uint32_t recordLimit) {
         portENTER_CRITICAL(&mux_);
         state_ = SessionLoggerState::ErrorIncomplete;
         stopDrainComplete_ = false;
-        lastError_ = SessionLoggerError::FIFO_CONSUMER_ERROR;
+        lastError_ = SessionLoggerError::FifoConsumerError;
         portEXIT_CRITICAL(&mux_);
         Serial.println(
             "Session logger error: FIFO lease recovery failed after storage error");
         return false;
       }
-      if (storageResult == SessionStorageError::StorageFull) {
-        transitionToStorageFull();
-      } else {
-        transitionToStorageError(storageResult);
-      }
+      transitionToStorageError(storageResult);
       return false;
     }
 
     if (!fifo_.commitOldest(token)) {
-      const bool leaseRecovered = fifo_.recoverOldestLease();
+      // The record is already durable. Republish only so a later explicit
+      // clear can reset the FIFO; this error state never retries the record.
+      fifo_.recoverOldestLease();
       portENTER_CRITICAL(&mux_);
       state_ = SessionLoggerState::ErrorIncomplete;
       stopDrainComplete_ = false;
-      lastError_ = SessionLoggerError::FIFO_CONSUMER_ERROR;
+      lastError_ = SessionLoggerError::FifoConsumerError;
       portEXIT_CRITICAL(&mux_);
       Serial.println(
           "Session logger error: durable record could not be removed from FIFO");
-      if (!leaseRecovered) {
-        Serial.println(
-            "Session logger error: FIFO consumer lease recovery failed");
-      }
-      return false;
-    }
-
-    if (storage_->getStatus().storageFull) {
-      transitionToStorageFull();
       return false;
     }
 
@@ -601,31 +758,34 @@ void SessionLogger::finishStopIfDrained() {
     return;
   }
 
-  if (!storage_->flush()) {
-    transitionToStorageError(storage_->getStatus().lastError);
+  uint32_t producerInFlight;
+  uint64_t dropped;
+  portENTER_CRITICAL(&mux_);
+  producerInFlight = producerInFlight_;
+  dropped = droppedPacketCount_;
+  portEXIT_CRITICAL(&mux_);
+  if (producerInFlight != 0U) {
     return;
   }
 
+  const SessionStorageError result = storage_->finalizeSession(
+      dropped, static_cast<uint64_t>(esp_timer_get_time()));
+  if (result != SessionStorageError::None) {
+    transitionToStorageError(result);
+    return;
+  }
+
+  const SessionStorageStatus storageStatus = storage_->getStatus();
   portENTER_CRITICAL(&mux_);
   if (state_ == SessionLoggerState::Stopping) {
-    state_ = SessionLoggerState::StoppedStored;
+    state_ = SessionLoggerState::Finalized;
     stopDrainComplete_ = true;
     earlyFlushNotified_ = false;
-    lastError_ = SessionLoggerError::NONE;
+    flushCycleActive_ = false;
+    lastError_ = SessionLoggerError::None;
+    sessionId_ = storageStatus.sessionId;
   }
   portEXIT_CRITICAL(&mux_);
-}
-
-void SessionLogger::transitionToStorageFull() {
-  portENTER_CRITICAL(&mux_);
-  state_ = SessionLoggerState::StorageFull;
-  // Storage-full is terminal but is not a successfully completed Stop drain.
-  // An already-reserved producer may also publish one final RAM record.
-  stopDrainComplete_ = false;
-  earlyFlushNotified_ = false;
-  lastError_ = SessionLoggerError::STORAGE_FULL;
-  portEXIT_CRITICAL(&mux_);
-  Serial.println("Session logger stopped: pqlog append area is full");
 }
 
 void SessionLogger::transitionToStorageError(SessionStorageError error) {
@@ -633,7 +793,57 @@ void SessionLogger::transitionToStorageError(SessionStorageError error) {
   state_ = SessionLoggerState::ErrorIncomplete;
   stopDrainComplete_ = false;
   earlyFlushNotified_ = false;
+  flushCycleActive_ = false;
   lastError_ = mapStorageError(error);
+  portEXIT_CRITICAL(&mux_);
+  Serial.print("Session logger storage error: ");
+  Serial.println(static_cast<unsigned>(error));
+}
+
+void SessionLogger::synchronizeRecoveredState(
+    const SessionStorageStatus& storageStatus) {
+  SessionLoggerState mappedState = SessionLoggerState::ErrorIncomplete;
+  SessionLoggerError mappedError = SessionLoggerError::None;
+
+  if (storageStatus.recoveryBlocked) {
+    mappedState = SessionLoggerState::ErrorIncomplete;
+    mappedError = SessionLoggerError::RecoveryFailed;
+  } else {
+    switch (storageStatus.persistentSessionState) {
+      case PersistentSessionState::Empty:
+        mappedState = SessionLoggerState::Idle;
+        break;
+      case PersistentSessionState::Finalized:
+        mappedState = SessionLoggerState::Finalized;
+        break;
+      case PersistentSessionState::RecoveredIncomplete:
+        mappedState = SessionLoggerState::RecoveredIncomplete;
+        break;
+      case PersistentSessionState::ErrorIncomplete:
+        mappedState = SessionLoggerState::ErrorIncomplete;
+        mappedError = SessionLoggerError::RecoveryFailed;
+        break;
+      case PersistentSessionState::Active:
+      case PersistentSessionState::Stopping:
+      default:
+        mappedState = SessionLoggerState::ErrorIncomplete;
+        mappedError = SessionLoggerError::RecoveryFailed;
+        break;
+    }
+  }
+
+  portENTER_CRITICAL(&mux_);
+  state_ = mappedState;
+  lastError_ = mappedError;
+  sessionId_ = storageStatus.sessionId;
+  selectedIntervalSeconds_ = storageStatus.selectedIntervalSeconds;
+  nextGlobalLogicalRecordIndex_ = storageStatus.nextLogicalRecordIndex;
+  stopDrainComplete_ = storageStatus.stopDrainComplete;
+  hasRecords_ = storageStatus.retainedRecordCount > 0U;
+  firstStm32Sequence_ = storageStatus.firstStm32Sequence;
+  lastStm32Sequence_ = storageStatus.lastStm32Sequence;
+  firstLogicalRecordIndex_ = storageStatus.firstRetainedLogicalIndex;
+  lastLogicalRecordIndex_ = storageStatus.lastRetainedLogicalIndex;
   portEXIT_CRITICAL(&mux_);
 }
 
@@ -666,25 +876,34 @@ bool SessionLogger::isSupportedInterval(uint32_t seconds) {
 SessionLoggerError SessionLogger::mapStorageError(
     SessionStorageError error) {
   switch (error) {
-    case SessionStorageError::StorageFull:
-      return SessionLoggerError::STORAGE_FULL;
     case SessionStorageError::FlashEraseFailed:
-      return SessionLoggerError::FLASH_ERASE_FAILED;
+      return SessionLoggerError::FlashEraseFailed;
     case SessionStorageError::FlashWriteFailed:
     case SessionStorageError::CommitWriteFailed:
-      return SessionLoggerError::FLASH_WRITE_FAILED;
+      return SessionLoggerError::FlashWriteFailed;
     case SessionStorageError::FlashReadFailed:
-      return SessionLoggerError::FLASH_READ_FAILED;
+      return SessionLoggerError::FlashReadFailed;
     case SessionStorageError::CodecEncodeFailed:
-      return SessionLoggerError::CODEC_ENCODE_FAILED;
+      return SessionLoggerError::CodecEncodeFailed;
     case SessionStorageError::ReadbackValidationFailed:
-      return SessionLoggerError::CODEC_VALIDATION_FAILED;
-    case SessionStorageError::MetadataMismatch:
-      return SessionLoggerError::STORAGE_METADATA_MISMATCH;
+    case SessionStorageError::SegmentHeaderValidationFailed:
+      return SessionLoggerError::CodecValidationFailed;
+    case SessionStorageError::RecordMetadataMismatch:
+    case SessionStorageError::LogicalIndexMismatch:
+    case SessionStorageError::SessionIdMismatch:
+      return SessionLoggerError::StorageMetadataMismatch;
+    case SessionStorageError::MetadataEncodeFailed:
+    case SessionStorageError::MetadataValidationFailed:
+    case SessionStorageError::MetadataGenerationExhausted:
+    case SessionStorageError::MetadataCopiesConflict:
+      return SessionLoggerError::MetadataCommitFailed;
+    case SessionStorageError::RecoveryBlocked:
+    case SessionStorageError::RecordGapOrCorruption:
+      return SessionLoggerError::RecoveryFailed;
     case SessionStorageError::None:
-      return SessionLoggerError::NONE;
+      return SessionLoggerError::None;
     default:
-      return SessionLoggerError::STORAGE_PREPARE_FAILED;
+      return SessionLoggerError::StorageStartFailed;
   }
 }
 
@@ -703,6 +922,8 @@ void SessionLogger::clearSessionCountersLocked() {
   lastStm32Sequence_ = 0U;
   firstLogicalRecordIndex_ = 0U;
   lastLogicalRecordIndex_ = 0U;
+  nextGlobalLogicalRecordIndex_ = 0U;
+  producerInFlight_ = 0U;
   hasRecords_ = false;
 }
 
@@ -711,10 +932,12 @@ void SessionLogger::printDebugSummary() const {
   const SessionLoggerStatus status = getStatus();
   Serial.print("Session logger session: ");
   printUint64(status.sessionId);
-  Serial.print(", accepted/stored/dropped: ");
+  Serial.print(", accepted/stored/retained/dropped: ");
   printUint64(status.acceptedPacketCount);
   Serial.print("/");
-  printUint64(status.storedRecordCount);
+  printUint64(status.totalStoredRecords);
+  Serial.print("/");
+  printUint64(status.retainedRecordCount);
   Serial.print("/");
   printUint64(status.droppedPacketCount);
   Serial.printf(", FIFO %u/%u, state %u, error %u\n",

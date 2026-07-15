@@ -17,16 +17,14 @@ class SessionLogger {
                              uint32_t stm32Sequence,
                              uint64_t captureTimestampUs);
   bool stopSession();
-
-  // Explicitly discards any retained RAM records after a stopped, full, or
-  // incomplete Stage 2C session. It never erases flash.
-  bool resetStoppedSession();
+  bool clearRetainedSession();
+  bool rescanRetainedStorage();
 
   bool isActive() const;
   SessionLoggerStatus getStatus() const;
 
-  // Read-only test support. Do not call these while the storage worker is
-  // consuming records or while resetStoppedSession() runs.
+  // Read-only RAM-FIFO test support. Do not call these while the storage
+  // worker is consuming records or while a retained-session clear runs.
   bool getRecordMetadata(uint32_t ordinal,
                          RamPacketRecordMetadata& metadata) const;
   bool copyPacketBytes(uint32_t ordinal,
@@ -43,10 +41,13 @@ class SessionLogger {
  private:
   static void workerTaskEntry(void* context);
   void workerTask();
+  void handleStartRequest();
+  void handleClearRequest();
+  void handleRescanRequest();
   bool drainRecords(uint32_t recordLimit);
   void finishStopIfDrained();
-  void transitionToStorageFull();
   void transitionToStorageError(SessionStorageError error);
+  void synchronizeRecoveredState(const SessionStorageStatus& storageStatus);
   void notifyWorker();
   void releaseWorkerBuffers();
   static bool isSupportedInterval(uint32_t seconds);
@@ -65,13 +66,15 @@ class SessionLogger {
   bool stopDrainComplete_ = false;
   bool earlyFlushNotified_ = false;
   SessionLoggerState state_ = SessionLoggerState::Disabled;
-  SessionLoggerError lastError_ = SessionLoggerError::NONE;
+  SessionLoggerError lastError_ = SessionLoggerError::None;
   uint64_t sessionId_ = 0;
-  uint64_t nextSessionId_ = 1;
   uint64_t nextGlobalLogicalRecordIndex_ = 0;
   uint32_t selectedIntervalSeconds_ = 0;
   uint32_t nextFlushDeadlineMs_ = 0;
   uint32_t bootId_ = 0;
+  uint32_t producerInFlight_ = 0;
+  bool stoppingMetadataCommitted_ = false;
+  bool flushCycleActive_ = false;
   uint64_t validPacketsOffered_ = 0;
   uint64_t acceptedPacketCount_ = 0;
   uint64_t droppedPacketCount_ = 0;
