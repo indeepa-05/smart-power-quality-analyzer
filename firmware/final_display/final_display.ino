@@ -10,6 +10,10 @@
 #include "FlashRecordCodec.h"
 #include <esp_timer.h>
 
+#ifndef SESSION_STORAGE_TEST_CONSOLE
+#define SESSION_STORAGE_TEST_CONSOLE 0
+#endif
+
 // --- UART Pin Definitions for STM32 ---
 #define STM_RX_PIN 6 // Connect to STM32 TX
 #define STM_TX_PIN 7 // Connect to STM32 RX
@@ -132,6 +136,16 @@ void defineFocusElements();
 void drawFocus();
 void drawSystemFooter();
 void handleInteraction(int16_t x, int16_t y);
+bool startLoggingSession();
+bool requestLoggingStop();
+void synchronizeLoggingState();
+
+#if SESSION_STORAGE_TEST_CONSOLE
+void processSessionStorageTestConsole();
+void printSessionStorageTestStatus();
+void printSessionStorageTestHelp();
+void reportSessionStorageTestStateChange();
+#endif
 
 // --- Hardware Interrupts & Inputs ---
 void encoderISR() {
@@ -166,6 +180,192 @@ bool isBackPressed() {
     return false;
 }
 
+bool startLoggingSession() {
+    if (isLogging) {
+        return false;
+    }
+
+    if (!sessionLogger.startSession(logIntervals[currentLogIntervalIdx])) {
+        return false;
+    }
+
+    isLogging = true;
+    screenNeedsUpdate = true;
+    return true;
+}
+
+bool requestLoggingStop() {
+    if (!isLogging || !sessionLogger.stopSession()) {
+        return false;
+    }
+
+    isLogging = false;
+    screenNeedsUpdate = true;
+    return true;
+}
+
+void synchronizeLoggingState() {
+    if (isLogging && !sessionLogger.isActive()) {
+        isLogging = false;
+        if (currentState == LOG_SCREEN) {
+            screenNeedsUpdate = true;
+        }
+    }
+}
+
+#if SESSION_STORAGE_TEST_CONSOLE
+const char* sessionLoggerStateText(SessionLoggerState state) {
+    switch (state) {
+        case SessionLoggerState::Disabled: return "Disabled";
+        case SessionLoggerState::Idle: return "Idle";
+        case SessionLoggerState::Active: return "Active";
+        case SessionLoggerState::Stopping: return "Stopping";
+        case SessionLoggerState::StoppedStored: return "StoppedStored";
+        case SessionLoggerState::StorageFull: return "StorageFull";
+        case SessionLoggerState::ErrorIncomplete: return "ErrorIncomplete";
+        case SessionLoggerState::Error: return "Error";
+        default: return "Unknown";
+    }
+}
+
+void printSessionStorageTestHelp() {
+    Serial.println("Stage 2C storage test console:");
+    Serial.println("  1/5/0/6 = select 1/5/10/60-second flush interval");
+    Serial.println("  L = start, S = stop and drain, P = status, H = help");
+}
+
+void printSessionStorageTestStatus() {
+    const SessionLoggerStatus logger = sessionLogger.getStatus();
+    const SessionStorageStatus storage = sessionStorage.getStatus();
+
+    Serial.println("Stage 2C status:");
+    Serial.print("  state: ");
+    Serial.println(sessionLoggerStateText(logger.state));
+    Serial.print("  initialized/storage available: ");
+    Serial.print(logger.initialized ? "yes" : "no");
+    Serial.print("/");
+    Serial.println(logger.storageAvailable ? "yes" : "no");
+    Serial.printf("  session/interval: %llu/%u s\n",
+                  static_cast<unsigned long long>(logger.sessionId),
+                  static_cast<unsigned>(logger.selectedIntervalSeconds));
+    Serial.printf("  FIFO occupancy/high-water/capacity: %u/%u/%u\n",
+                  static_cast<unsigned>(logger.fifoOccupancy),
+                  static_cast<unsigned>(logger.fifoHighWaterMark),
+                  static_cast<unsigned>(logger.fifoCapacity));
+    Serial.printf("  offered/accepted/stored/dropped/unstored: %llu/%llu/%llu/%llu/%llu\n",
+                  static_cast<unsigned long long>(logger.validPacketsOffered),
+                  static_cast<unsigned long long>(logger.acceptedPacketCount),
+                  static_cast<unsigned long long>(logger.storedRecordCount),
+                  static_cast<unsigned long long>(logger.droppedPacketCount),
+                  static_cast<unsigned long long>(logger.unstoredPacketCount));
+    Serial.printf("  invalid length/first seq/last seq: %llu/%u/%u\n",
+                  static_cast<unsigned long long>(logger.invalidLengthRejectionCount),
+                  static_cast<unsigned>(logger.firstStm32Sequence),
+                  static_cast<unsigned>(logger.lastStm32Sequence));
+    Serial.printf("  first/last logical index: %llu/%llu\n",
+                  static_cast<unsigned long long>(logger.firstLogicalRecordIndex),
+                  static_cast<unsigned long long>(logger.lastLogicalRecordIndex));
+    Serial.printf("  erase/write/read/validation failures: %llu/%llu/%llu/%llu\n",
+                  static_cast<unsigned long long>(logger.flashEraseFailureCount),
+                  static_cast<unsigned long long>(logger.flashWriteFailureCount),
+                  static_cast<unsigned long long>(logger.flashReadFailureCount),
+                  static_cast<unsigned long long>(logger.codecValidationFailureCount));
+    Serial.printf("  segment/slot/next offset: %u/%u/0x%08lX\n",
+                  static_cast<unsigned>(logger.currentDataSegment),
+                  static_cast<unsigned>(logger.currentSlotInSegment),
+                  static_cast<unsigned long>(logger.nextPartitionRelativeWriteOffset));
+    Serial.printf("  bytes/max records: %llu/%u\n",
+                  static_cast<unsigned long long>(logger.bytesWritten),
+                  static_cast<unsigned>(logger.maximumRecords));
+    Serial.printf("  erased segments/storage prepared: %u/%s\n",
+                  static_cast<unsigned>(storage.erasedSegmentCount),
+                  storage.prepared ? "yes" : "no");
+    Serial.print("  storage full/stop drain complete: ");
+    Serial.print(logger.storageFull ? "yes" : "no");
+    Serial.print("/");
+    Serial.println(logger.stopDrainComplete ? "yes" : "no");
+    Serial.printf("  logger/storage/codec/esp error: %u/%u/%u/%ld\n",
+                  static_cast<unsigned>(logger.lastError),
+                  static_cast<unsigned>(storage.lastError),
+                  static_cast<unsigned>(storage.lastCodecError),
+                  static_cast<long>(storage.lastEspError));
+}
+
+void processSessionStorageTestConsole() {
+    while (Serial.available() > 0) {
+        const char command = static_cast<char>(Serial.read());
+        switch (command) {
+            case '1': currentLogIntervalIdx = 0; break;
+            case '5': currentLogIntervalIdx = 1; break;
+            case '0': currentLogIntervalIdx = 2; break;
+            case '6': currentLogIntervalIdx = 3; break;
+            case 'l':
+            case 'L':
+                Serial.println(startLoggingSession()
+                                   ? "Stage 2C session start succeeded"
+                                   : "Stage 2C session start failed");
+                break;
+            case 's':
+            case 'S':
+                Serial.println(requestLoggingStop()
+                                   ? "Stage 2C Stop requested"
+                                   : "Stage 2C Stop request failed");
+                break;
+            case 'p':
+            case 'P':
+                printSessionStorageTestStatus();
+                break;
+            case 'h':
+            case 'H':
+                printSessionStorageTestHelp();
+                break;
+            case '\r':
+            case '\n':
+            case ' ':
+            case '\t':
+                break;
+            default:
+                Serial.println("Unknown Stage 2C command; press H for help");
+                break;
+        }
+
+        if (command == '1' || command == '5' ||
+            command == '0' || command == '6') {
+            Serial.printf("Stage 2C interval selected: %u seconds\n",
+                          static_cast<unsigned>(
+                              logIntervals[currentLogIntervalIdx]));
+        }
+    }
+
+    reportSessionStorageTestStateChange();
+}
+
+void reportSessionStorageTestStateChange() {
+    static SessionLoggerState previousState = SessionLoggerState::Disabled;
+    const SessionLoggerStatus logger = sessionLogger.getStatus();
+
+    if (logger.state == previousState) {
+        return;
+    }
+    previousState = logger.state;
+
+    if (logger.state == SessionLoggerState::StoppedStored) {
+        Serial.println("Stage 2C Stop drain completed");
+    } else if (logger.state == SessionLoggerState::StorageFull) {
+        Serial.println("Stage 2C storage full");
+    } else if (logger.state == SessionLoggerState::ErrorIncomplete ||
+               logger.state == SessionLoggerState::Error) {
+        const SessionStorageStatus storage = sessionStorage.getStatus();
+        Serial.printf(
+            "Stage 2C storage error: logger=%u storage=%u codec=%u esp=%ld\n",
+            static_cast<unsigned>(logger.lastError),
+            static_cast<unsigned>(storage.lastError),
+            static_cast<unsigned>(storage.lastCodecError),
+            static_cast<long>(storage.lastEspError));
+    }
+}
+#endif
+
 
 // --- UART Reading Function ---
 void readUART() {
@@ -183,13 +383,11 @@ void readUART() {
                 }
                 
                 if (sum == pkt.checksum) {
-                    if (sessionLogger.isActive()) {
-                        sessionLogger.submitValidatedPacket(
-                            reinterpret_cast<const uint8_t*>(&pkt),
-                            sizeof(pkt),
-                            pkt.seq,
-                            static_cast<uint64_t>(esp_timer_get_time()));
-                    }
+                    sessionLogger.submitValidatedPacket(
+                        reinterpret_cast<const uint8_t*>(&pkt),
+                        sizeof(pkt),
+                        pkt.seq,
+                        static_cast<uint64_t>(esp_timer_get_time()));
 
                     LiveTelemetrySnapshot snapshot = {
                         pkt.seq,
@@ -1140,8 +1338,11 @@ void setup(void) {
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
   sessionStorage.begin();
-  sessionLogger.begin();
+  sessionLogger.begin(sessionStorage);
   firebaseBridge.begin();
+#if SESSION_STORAGE_TEST_CONSOLE
+  printSessionStorageTestHelp();
+#endif
 }
 
 // --- Main Touch/Click Handler ---
@@ -1198,16 +1399,10 @@ void handleInteraction(int16_t x, int16_t y) {
 
         case LOG_SCREEN:
             if (x > 70 && x < 220 && y > 185 && y < 230) {
-                if (!isLogging && sessionLogger.startSession(logIntervals[currentLogIntervalIdx])) {
-                    isLogging = true;
-                    screenNeedsUpdate = true;
-                }
+                startLoggingSession();
             }
             else if (x > 260 && x < 410 && y > 185 && y < 230) {
-                if (isLogging && sessionLogger.stopSession()) {
-                    isLogging = false;
-                    screenNeedsUpdate = true;
-                }
+                requestLoggingStop();
             }
             else if (x > 10 && x < 150 && y > 245 && y < 295) {
                 currentState = MENU_SCREEN;
@@ -1343,6 +1538,10 @@ void handleInteraction(int16_t x, int16_t y) {
 void loop() {
     // 1. Process Incoming Packets over RX0 & Trigger Graph/Text Updates
     readUART();
+    synchronizeLoggingState();
+#if SESSION_STORAGE_TEST_CONSOLE
+    processSessionStorageTestConsole();
+#endif
 
     // 2. Process System Clock Fake RTC
     if (millis() - lastTimeTick >= 1000) {

@@ -14,6 +14,19 @@ class RamPacketFifo {
     INVALID_ARGUMENT
   };
 
+  enum class ConsumeResult : uint8_t {
+    Copied = 0,
+    Empty,
+    Busy,
+    InvalidArgument,
+    Changed
+  };
+
+  struct ConsumerToken {
+    uint32_t slotIndex;
+    uint64_t logicalRecordIndex;
+  };
+
   struct Status {
     uint32_t capacity;
     uint32_t occupancy;
@@ -37,6 +50,21 @@ class RamPacketFifo {
                   uint64_t logicalRecordIndex,
                   uint32_t stm32Sequence);
 
+  // Reserves and copies the oldest published record without exposing PSRAM.
+  // commitOldest() removes it only after durable storage succeeds;
+  // cancelOldest() republishes it unchanged for a later retry.
+  ConsumeResult copyOldest(uint8_t* destination,
+                           size_t destinationLength,
+                           RamPacketRecordMetadata& metadata,
+                           ConsumerToken& token);
+  bool commitOldest(const ConsumerToken& token);
+  bool cancelOldest(const ConsumerToken& token);
+
+  // Fatal-path recovery only: republish the currently leased oldest slot
+  // without advancing the FIFO. This prevents an invariant failure from
+  // leaving the ring permanently locked in CONSUMING state.
+  bool recoverOldestLease();
+
   Status getStatus() const;
 
   // Read-only Stage 1 test helpers. Published slots are immutable until reset.
@@ -55,7 +83,9 @@ class RamPacketFifo {
   enum class SlotState : uint8_t {
     EMPTY = 0,
     RESERVED,
-    PUBLISHED
+    PUBLISHED,
+    CONSUMING,
+    INSPECTING
   };
 
   struct RamPacketSlot {
@@ -70,9 +100,6 @@ class RamPacketFifo {
   static_assert(sizeof(RamPacketSlot) == SESSION_FIFO_SLOT_BYTES,
                 "A Stage 1 PSRAM FIFO slot must remain 4376 bytes");
 
-  bool locatePublishedSlot(uint32_t ordinal,
-                           uint32_t& slotIndex,
-                           uint64_t& logicalRecordIndex) const;
   void release();
 
   RamPacketSlot* slots_ = nullptr;
@@ -82,5 +109,7 @@ class RamPacketFifo {
   uint32_t occupancy_ = 0;
   uint32_t highWaterMark_ = 0;
   bool reservationActive_ = false;
+  bool consumerReservationActive_ = false;
+  mutable bool inspectionReservationActive_ = false;
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
 };
