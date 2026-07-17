@@ -105,7 +105,8 @@ enum class SessionStorageError : uint8_t {
   ReaderAlreadyOpen,
   ReaderNotOpen,
   ReaderStale,
-  ReaderEnd
+  ReaderEnd,
+  InvalidSynchronizationTransition
 };
 
 struct SessionStorageStartInfo {
@@ -137,6 +138,7 @@ struct SessionStorageStatus {
   uint32_t size;
   uint64_t endAddress;
   uint64_t selectedMetadataGeneration;
+  uint64_t sourceMetadataGeneration;
   PersistentSessionState persistentSessionState;
   SessionSynchronizationState synchronizationState;
   uint64_t sessionId;
@@ -187,6 +189,7 @@ struct RetainedSessionInfo {
   bool countersPartial;
   bool corruptionOrGap;
   uint64_t metadataGeneration;
+  uint64_t sourceMetadataGeneration;
   uint64_t sessionId;
   SessionSynchronizationState synchronizationState;
   uint32_t selectedIntervalSeconds;
@@ -263,6 +266,11 @@ class SessionStorage {
 
   RetainedSessionInfo getRetainedSessionInfo() const;
   SessionStorageError openChronologicalReader(SessionStorageReader& reader);
+  SessionStorageError readNextEncodedRecord(
+      SessionStorageReader& reader,
+      uint8_t* destination,
+      uint32_t destinationLength,
+      FlashRecordMetadata& recordMetadata);
   SessionStorageError readNextRecord(
       SessionStorageReader& reader,
       uint8_t* recordScratchBuffer,
@@ -270,6 +278,9 @@ class SessionStorage {
       uint8_t* packetDestination,
       uint32_t packetDestinationLength,
       FlashRecordMetadata& recordMetadata);
+  SessionStorageError transitionSynchronizationState(
+      SessionStorageReader& reader,
+      SessionSynchronizationState desiredState);
   void closeReader(SessionStorageReader& reader);
 
   SessionStorageStatus getStatus() const;
@@ -303,6 +314,13 @@ class SessionStorage {
                                           uint8_t* destination,
                                           FlashRecordMetadata& metadata,
                                           bool countFailure);
+  SessionStorageError readNextRecordLocked(
+      SessionStorageReader& reader,
+      uint8_t* recordBuffer,
+      uint32_t recordBufferLength,
+      uint8_t* packetDestination,
+      uint32_t packetDestinationLength,
+      FlashRecordMetadata& recordMetadata);
 
   int16_t findSummaryByPhysical(uint16_t physicalSegment) const;
   void removeSummaryAt(uint16_t summaryIndex);

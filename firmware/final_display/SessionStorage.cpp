@@ -64,9 +64,22 @@ bool isRetainedState(PersistentSessionState state) {
          state == PersistentSessionState::RecoveredIncomplete;
 }
 
+bool synchronizationStateValid(SessionSynchronizationState state) {
+  switch (state) {
+    case SessionSynchronizationState::NotSynced:
+    case SessionSynchronizationState::Synced:
+    case SessionSynchronizationState::Uploading:
+    case SessionSynchronizationState::SyncError:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool metadataPayloadEqual(const PersistentSessionMetadata& left,
                           const PersistentSessionMetadata& right) {
-  return left.sessionId == right.sessionId &&
+  return left.sourceMetadataGeneration == right.sourceMetadataGeneration &&
+         left.sessionId == right.sessionId &&
          left.state == right.state &&
          left.synchronizationState == right.synchronizationState &&
          left.flags == right.flags &&
@@ -297,7 +310,7 @@ SessionStorageError SessionStorage::startNewSession(
   PersistentSessionMetadata next{};
   next.state = PersistentSessionState::Active;
   next.synchronizationState =
-      SessionSynchronizationState::NotSynchronized;
+      SessionSynchronizationState::NotSynced;
   next.selectedFlushIntervalSeconds = selectedIntervalSeconds;
   next.bootId = bootId;
   next.startUptimeUs = startUptimeUs;
@@ -474,7 +487,7 @@ SessionStorageError SessionStorage::clearRetainedSession() {
   PersistentSessionMetadata empty{};
   empty.state = PersistentSessionState::Empty;
   empty.synchronizationState =
-      SessionSynchronizationState::NotSynchronized;
+      SessionSynchronizationState::NotSynced;
   empty.nextSessionId = maximum64(
       previous.nextSessionId, discoveredNextSessionIdFloor_);
   if (empty.nextSessionId == 0U) {
@@ -592,7 +605,7 @@ SessionStorageError SessionStorage::rescanRetainedStorage() {
     PersistentSessionMetadata empty{};
     empty.state = PersistentSessionState::Empty;
     empty.synchronizationState =
-        SessionSynchronizationState::NotSynchronized;
+        SessionSynchronizationState::NotSynced;
     empty.nextSessionId = discoveredNextSessionIdFloor_;
     empty.nextGlobalLogicalIndex = discoveredNextLogicalIndexFloor_;
     empty.nextSegmentSequence = discoveredNextSegmentSequenceFloor_;
@@ -883,6 +896,10 @@ RetainedSessionInfo SessionStorage::getRetainedSessionInfo() const {
   info.corruptionOrGap =
       (metadata_.flags & SessionMetadataCorruptionOrGap) != 0U;
   info.metadataGeneration = metadata_.generation;
+  info.sourceMetadataGeneration =
+      metadata_.sourceMetadataGeneration != 0U
+          ? metadata_.sourceMetadataGeneration
+          : metadata_.generation;
   info.sessionId = metadata_.sessionId;
   info.synchronizationState = metadata_.synchronizationState;
   info.selectedIntervalSeconds =
@@ -945,6 +962,25 @@ SessionStorageError SessionStorage::openChronologicalReader(
   return SessionStorageError::None;
 }
 
+SessionStorageError SessionStorage::readNextEncodedRecord(
+    SessionStorageReader& reader,
+    uint8_t* destination,
+    uint32_t destinationLength,
+    FlashRecordMetadata& recordMetadata) {
+  SemaphoreGuard operation(operationMutex_);
+  if (!operation.locked()) {
+    setError(SessionStorageError::AllocationFailed);
+    return SessionStorageError::AllocationFailed;
+  }
+
+  return readNextRecordLocked(reader,
+                              destination,
+                              destinationLength,
+                              nullptr,
+                              0U,
+                              recordMetadata);
+}
+
 SessionStorageError SessionStorage::readNextRecord(
     SessionStorageReader& reader,
     uint8_t* recordScratchBuffer,
@@ -958,12 +994,33 @@ SessionStorageError SessionStorage::readNextRecord(
     return SessionStorageError::AllocationFailed;
   }
 
-  if (recordScratchBuffer == nullptr || packetDestination == nullptr) {
+  if (packetDestination == nullptr) {
     setError(SessionStorageError::NullArgument);
     return SessionStorageError::NullArgument;
   }
-  if (recordScratchBufferLength < FLASH_RECORD_BYTES ||
-      packetDestinationLength < FLASH_RECORD_PAYLOAD_BYTES) {
+
+  return readNextRecordLocked(reader,
+                              recordScratchBuffer,
+                              recordScratchBufferLength,
+                              packetDestination,
+                              packetDestinationLength,
+                              recordMetadata);
+}
+
+SessionStorageError SessionStorage::readNextRecordLocked(
+    SessionStorageReader& reader,
+    uint8_t* recordBuffer,
+    uint32_t recordBufferLength,
+    uint8_t* packetDestination,
+    uint32_t packetDestinationLength,
+    FlashRecordMetadata& recordMetadata) {
+  if (recordBuffer == nullptr) {
+    setError(SessionStorageError::NullArgument);
+    return SessionStorageError::NullArgument;
+  }
+  if (recordBufferLength < FLASH_RECORD_BYTES ||
+      (packetDestination != nullptr &&
+       packetDestinationLength < FLASH_RECORD_PAYLOAD_BYTES)) {
     setError(SessionStorageError::BufferTooShort);
     return SessionStorageError::BufferTooShort;
   }
@@ -1020,30 +1077,32 @@ SessionStorageError SessionStorage::readNextRecord(
 
   FlashRecordMetadata decoded{};
   const SessionStorageError readResult = readValidatedRecord(
-      physicalSegment, slot, recordScratchBuffer, decoded, true);
+      physicalSegment, slot, recordBuffer, decoded, true);
   if (readResult != SessionStorageError::None) {
     return readResult;
   }
-  if (decoded.sessionId != reader.sessionId ||
-      decoded.logicalRecordIndex != reader.nextLogicalRecordIndex) {
+  if (decoded.sessionId != readerSessionId ||
+      decoded.logicalRecordIndex != logicalRecordIndex) {
     setError(SessionStorageError::RecordMetadataMismatch,
              ESP_OK,
              FlashRecordCodecError::Ok);
     return SessionStorageError::RecordMetadataMismatch;
   }
-  const FlashRecordCodecError copyResult = FlashRecordCodec::copyPayload(
-      recordScratchBuffer,
-      FLASH_RECORD_BYTES,
-      packetDestination,
-      packetDestinationLength);
-  if (copyResult != FlashRecordCodecError::Ok) {
-    portENTER_CRITICAL(&mux_);
-    ++status_.codecValidationFailureCount;
-    portEXIT_CRITICAL(&mux_);
-    setError(SessionStorageError::ReadbackValidationFailed,
-             ESP_OK,
-             copyResult);
-    return SessionStorageError::ReadbackValidationFailed;
+  if (packetDestination != nullptr) {
+    const FlashRecordCodecError copyResult = FlashRecordCodec::copyPayload(
+        recordBuffer,
+        FLASH_RECORD_BYTES,
+        packetDestination,
+        packetDestinationLength);
+    if (copyResult != FlashRecordCodecError::Ok) {
+      portENTER_CRITICAL(&mux_);
+      ++status_.codecValidationFailureCount;
+      portEXIT_CRITICAL(&mux_);
+      setError(SessionStorageError::ReadbackValidationFailed,
+               ESP_OK,
+               copyResult);
+      return SessionStorageError::ReadbackValidationFailed;
+    }
   }
 
   portENTER_CRITICAL(&mux_);
@@ -1065,6 +1124,70 @@ SessionStorageError SessionStorage::readNextRecord(
     ++reader.nextLogicalRecordIndex;
   }
   recordMetadata = decoded;
+  portEXIT_CRITICAL(&mux_);
+  return SessionStorageError::None;
+}
+
+SessionStorageError SessionStorage::transitionSynchronizationState(
+    SessionStorageReader& reader,
+    SessionSynchronizationState desiredState) {
+  SemaphoreGuard operation(operationMutex_);
+  if (!operation.locked()) {
+    setError(SessionStorageError::AllocationFailed);
+    return SessionStorageError::AllocationFailed;
+  }
+  if (!synchronizationStateValid(desiredState)) {
+    setError(SessionStorageError::InvalidSynchronizationTransition);
+    return SessionStorageError::InvalidSynchronizationTransition;
+  }
+
+  portENTER_CRITICAL(&mux_);
+  const bool ownsActiveReader = readerOpen_ && reader.open &&
+      reader.readerToken == activeReaderToken_ &&
+      reader.metadataGeneration == activeReaderGeneration_ &&
+      reader.sessionId == activeReaderSessionId_;
+  const bool storageReady = status_.available && !status_.prepared &&
+      !status_.recoveryBlocked && isRetainedState(metadata_.state) &&
+      metadata_.retainedRecordCount > 0U;
+  const bool readerCurrent = ownsActiveReader &&
+      reader.metadataGeneration == metadata_.generation &&
+      reader.sessionId == metadata_.sessionId;
+  const SessionSynchronizationState currentState =
+      metadata_.synchronizationState;
+  PersistentSessionMetadata next = metadata_;
+  portEXIT_CRITICAL(&mux_);
+
+  if (!storageReady) {
+    setError(SessionStorageError::InvalidPersistentState);
+    return SessionStorageError::InvalidPersistentState;
+  }
+  if (!readerCurrent) {
+    setError(ownsActiveReader ? SessionStorageError::ReaderStale
+                             : SessionStorageError::ReaderNotOpen);
+    return ownsActiveReader ? SessionStorageError::ReaderStale
+                            : SessionStorageError::ReaderNotOpen;
+  }
+  if (desiredState == SessionSynchronizationState::NotSynced &&
+      currentState != SessionSynchronizationState::NotSynced) {
+    setError(SessionStorageError::InvalidSynchronizationTransition);
+    return SessionStorageError::InvalidSynchronizationTransition;
+  }
+  if (desiredState == currentState) {
+    return SessionStorageError::None;
+  }
+
+  if (next.sourceMetadataGeneration == 0U) {
+    next.sourceMetadataGeneration = next.generation;
+  }
+  next.synchronizationState = desiredState;
+  const SessionStorageError commitResult = commitMetadata(next);
+  if (commitResult != SessionStorageError::None) {
+    return commitResult;
+  }
+
+  portENTER_CRITICAL(&mux_);
+  reader.metadataGeneration = next.generation;
+  activeReaderGeneration_ = next.generation;
   portEXIT_CRITICAL(&mux_);
   return SessionStorageError::None;
 }
@@ -1227,7 +1350,7 @@ SessionStorageError SessionStorage::loadMetadataCopies(
     metadata_ = PersistentSessionMetadata{};
     metadata_.state = PersistentSessionState::Empty;
     metadata_.synchronizationState =
-        SessionSynchronizationState::NotSynchronized;
+        SessionSynchronizationState::NotSynced;
     metadata_.nextSessionId = 1U;
     metadata_.nextSegmentSequence = 1U;
     metadata_.oldestPhysicalSegment = SESSION_INVALID_PHYSICAL_INDEX;
@@ -2154,6 +2277,10 @@ void SessionStorage::applyMetadataToStatusLocked() {
   status_.metadataBValid = copyBValid_;
   status_.selectedMetadataCopy = selectedMetadataCopy_;
   status_.selectedMetadataGeneration = metadata_.generation;
+  status_.sourceMetadataGeneration =
+      metadata_.sourceMetadataGeneration != 0U
+          ? metadata_.sourceMetadataGeneration
+          : metadata_.generation;
   status_.persistentSessionState = metadata_.state;
   status_.synchronizationState = metadata_.synchronizationState;
   status_.sessionId = metadata_.sessionId;
