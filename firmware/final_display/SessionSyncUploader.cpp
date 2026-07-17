@@ -555,6 +555,17 @@ bool SessionSyncUploader::buildImmutableManifest() {
   immutable_.lastStm32Sequence = retained_.lastStm32Sequence;
   immutable_.sourceMetadataGeneration =
       retained_.sourceMetadataGeneration;
+  immutable_.sessionTimeValid = retained_.startWallClockValid;
+  immutable_.sessionEndTimeValid = retained_.endWallClockValid;
+  immutable_.timeSource = SyncManifestTimeSource::Ntp;
+  immutable_.sessionBootId = retained_.bootId;
+  immutable_.sessionStartEpochMs = retained_.startWallClockValid
+      ? retained_.startWallClockUnixMs
+      : 0U;
+  immutable_.sessionStartCaptureTimestampUs = retained_.startUptimeUs;
+  immutable_.sessionEndEpochMs = retained_.endWallClockValid
+      ? retained_.endWallClockUnixMs
+      : 0U;
   if (SessionSyncProtocol::calculateChunkCount(
           immutable_.retainedCount, immutable_.chunkCount) !=
       SessionSyncProtocolError::Ok) {
@@ -594,7 +605,8 @@ bool SessionSyncUploader::parseCloudManifest(
   if (!parseUint32Variant(object["schemaVersion"], schemaVersion)) {
     return false;
   }
-  if (schemaVersion != SESSION_SYNC_SCHEMA_VERSION) {
+  if (schemaVersion != SESSION_SYNC_SCHEMA_VERSION &&
+      schemaVersion != SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION) {
     manifest.state = SyncCloudManifestState::Unknown;
     return true;
   }
@@ -666,6 +678,34 @@ bool SessionSyncUploader::parseCloudManifest(
   } else {
     return false;
   }
+  if (schemaVersion == SESSION_SYNC_SCHEMA_VERSION) {
+    if (!parseBoolVariant(
+            object["sessionTimeValid"], immutable.sessionTimeValid) ||
+        !parseBoolVariant(
+            object["sessionEndTimeValid"], immutable.sessionEndTimeValid) ||
+        !stringEquals(object["timeSource"], "ntp") ||
+        !parseUint32Variant(
+            object["sessionBootId"], immutable.sessionBootId) ||
+        !parseDecimalVariant(
+            object["sessionStartEpochMs"],
+            immutable.sessionStartEpochMs) ||
+        !parseDecimalVariant(
+            object["sessionStartCaptureTimestampUs"],
+            immutable.sessionStartCaptureTimestampUs)) {
+      return false;
+    }
+    immutable.timeSource = SyncManifestTimeSource::Ntp;
+    if (immutable.sessionEndTimeValid) {
+      if (!parseDecimalVariant(
+              object["sessionEndEpochMs"], immutable.sessionEndEpochMs)) {
+        return false;
+      }
+    } else if (!object["sessionEndEpochMs"].isNull()) {
+      return false;
+    }
+  } else {
+    immutable.timeSource = SyncManifestTimeSource::None;
+  }
   if (!object["manifestCrc32c"].is<const char*>()) {
     return false;
   }
@@ -716,6 +756,9 @@ bool SessionSyncUploader::buildManifestJson(
   char firstLogical[21]{};
   char lastLogical[21]{};
   char sourceGeneration[21]{};
+  char sessionStartEpoch[21]{};
+  char sessionStartCapture[21]{};
+  char sessionEndEpoch[21]{};
   char manifestCrc[9]{};
   if (!formatDecimal(immutable_.sessionId, sessionId) ||
       !formatDecimal(immutable_.totalStored, totalStored) ||
@@ -724,6 +767,11 @@ bool SessionSyncUploader::buildManifestJson(
       !formatDecimal(immutable_.lastLogicalIndex, lastLogical) ||
       !formatDecimal(
           immutable_.sourceMetadataGeneration, sourceGeneration) ||
+      !formatDecimal(immutable_.sessionStartEpochMs, sessionStartEpoch) ||
+      !formatDecimal(immutable_.sessionStartCaptureTimestampUs,
+                     sessionStartCapture) ||
+      (immutable_.sessionEndTimeValid &&
+       !formatDecimal(immutable_.sessionEndEpochMs, sessionEndEpoch)) ||
       SessionSyncProtocol::formatCrc32cHex(
           manifestCrc32c_, manifestCrc, sizeof(manifestCrc)) !=
           SessionSyncProtocolError::Ok) {
@@ -744,8 +792,12 @@ bool SessionSyncUploader::buildManifestJson(
       "\"truncated\":%s,\"recoveredIncomplete\":%s,"
       "\"countersPartial\":%s,"
       "\"sourceMetadataGeneration\":\"%s\","
-      "\"uploadStartedAt\":",
-      static_cast<unsigned>(SESSION_SYNC_SCHEMA_VERSION),
+      "\"sessionTimeValid\":%s,"
+      "\"sessionStartEpochMs\":\"%s\","
+      "\"sessionStartCaptureTimestampUs\":\"%s\","
+      "\"sessionEndTimeValid\":%s,"
+      "\"sessionBootId\":%u,\"timeSource\":\"ntp\"",
+      static_cast<unsigned>(immutable_.schemaVersion),
       complete ? "complete" : "uploading",
       immutable_.deviceId,
       sessionId,
@@ -765,7 +817,16 @@ bool SessionSyncUploader::buildManifestJson(
       immutable_.truncated ? "true" : "false",
       immutable_.recoveredIncomplete ? "true" : "false",
       immutable_.countersPartial ? "true" : "false",
-      sourceGeneration);
+      sourceGeneration,
+      immutable_.sessionTimeValid ? "true" : "false",
+      sessionStartEpoch,
+      sessionStartCapture,
+      immutable_.sessionEndTimeValid ? "true" : "false",
+      static_cast<unsigned>(immutable_.sessionBootId));
+  if (immutable_.sessionEndTimeValid) {
+    writer.appendFormat(",\"sessionEndEpochMs\":\"%s\"", sessionEndEpoch);
+  }
+  writer.append(",\"uploadStartedAt\":");
   if (uploadStartedAtMs > 0U) {
     char startedAt[21]{};
     if (!formatDecimal(uploadStartedAtMs, startedAt)) {
@@ -801,13 +862,16 @@ bool SessionSyncUploader::buildIndexJson(
   char overwritten[21]{};
   char firstLogical[21]{};
   char lastLogical[21]{};
+  char sessionStartEpoch[21]{};
   if (persistentState == nullptr ||
       immutable_.retainedCount > UINT32_MAX ||
       !formatDecimal(immutable_.sessionId, sessionId) ||
       !formatDecimal(immutable_.totalStored, totalStored) ||
       !formatDecimal(immutable_.overwrittenCount, overwritten) ||
       !formatDecimal(immutable_.firstLogicalIndex, firstLogical) ||
-      !formatDecimal(immutable_.lastLogicalIndex, lastLogical)) {
+      !formatDecimal(immutable_.lastLogicalIndex, lastLogical) ||
+      (immutable_.sessionTimeValid &&
+       !formatDecimal(immutable_.sessionStartEpochMs, sessionStartEpoch))) {
     return false;
   }
   JsonBufferWriter writer(jsonBuffer_, SESSION_SYNC_JSON_BUFFER_BYTES);
@@ -819,8 +883,8 @@ bool SessionSyncUploader::buildIndexJson(
       "\"firstLogicalIndex\":\"%s\",\"lastLogicalIndex\":\"%s\","
       "\"truncated\":%s,\"recoveredIncomplete\":%s,"
       "\"countersPartial\":%s,\"chunkCount\":%u,"
-      "\"uploadStartedAt\":",
-      static_cast<unsigned>(SESSION_SYNC_SCHEMA_VERSION),
+      "\"sessionTimeValid\":%s",
+      static_cast<unsigned>(immutable_.schemaVersion),
       complete ? "complete" : "uploading",
       immutable_.deviceId,
       sessionId,
@@ -833,7 +897,13 @@ bool SessionSyncUploader::buildIndexJson(
       immutable_.truncated ? "true" : "false",
       immutable_.recoveredIncomplete ? "true" : "false",
       immutable_.countersPartial ? "true" : "false",
-      static_cast<unsigned>(immutable_.chunkCount));
+      static_cast<unsigned>(immutable_.chunkCount),
+      immutable_.sessionTimeValid ? "true" : "false");
+  if (immutable_.sessionTimeValid) {
+    writer.appendFormat(",\"sessionStartEpochMs\":\"%s\"",
+                        sessionStartEpoch);
+  }
+  writer.append(",\"uploadStartedAt\":");
   if (uploadStartedAtMs > 0U) {
     char startedAt[21]{};
     if (!formatDecimal(uploadStartedAtMs, startedAt)) {
@@ -939,7 +1009,7 @@ bool SessionSyncUploader::buildChunkJson(size_t& outputLength) {
       "\"recordCount\":%u,\"recordSize\":%u,\"rawBytes\":%u,"
       "\"crc32c\":\"%s\",\"encoding\":\"base64\","
       "\"recordFormat\":\"PQR1\"},\"payload\":\"",
-      static_cast<unsigned>(SESSION_SYNC_SCHEMA_VERSION),
+      static_cast<unsigned>(SESSION_SYNC_CHUNK_SCHEMA_VERSION),
       static_cast<unsigned>(nextChunk_),
       firstLogical,
       lastLogical,
@@ -996,7 +1066,7 @@ bool SessionSyncUploader::parseAndVerifyChunkMeta(
           SessionSyncProtocolError::Ok) {
     return false;
   }
-  return schemaVersion == SESSION_SYNC_SCHEMA_VERSION &&
+  return schemaVersion == SESSION_SYNC_CHUNK_SCHEMA_VERSION &&
          chunkIndex == nextChunk_ &&
          firstLogical == chunkFirstLogicalIndex_ &&
          lastLogical == chunkLastLogicalIndex_ &&
@@ -1029,10 +1099,13 @@ bool SessionSyncUploader::parseAndVerifyIndex(
   bool truncated = false;
   bool recovered = false;
   bool countersPartial = false;
+  bool sessionTimeValid = false;
+  uint64_t sessionStartEpochMs = 0U;
   uint64_t startedAt = 0U;
   uint64_t completedAt = 0U;
-  return parseUint32Variant(object["schemaVersion"], schemaVersion) &&
-         schemaVersion == SESSION_SYNC_SCHEMA_VERSION &&
+  const bool baseMatches =
+         parseUint32Variant(object["schemaVersion"], schemaVersion) &&
+         schemaVersion == immutable_.schemaVersion &&
          stringEquals(object["state"], "complete") &&
          stringEquals(object["deviceId"], immutable_.deviceId) &&
          parseDecimalVariant(object["sessionId"], sessionId) &&
@@ -1058,9 +1131,20 @@ bool SessionSyncUploader::parseAndVerifyIndex(
          countersPartial == immutable_.countersPartial &&
          parseUint32Variant(object["chunkCount"], chunkCount) &&
          chunkCount == immutable_.chunkCount &&
+         parseBoolVariant(object["sessionTimeValid"], sessionTimeValid) &&
+         sessionTimeValid == immutable_.sessionTimeValid &&
          parseTimestamp(object["uploadStartedAt"], startedAt) &&
          startedAt == uploadStartedAtMs_ &&
          parseTimestamp(object["uploadCompletedAt"], completedAt);
+  if (!baseMatches) {
+    return false;
+  }
+  if (immutable_.sessionTimeValid) {
+    return parseDecimalVariant(
+               object["sessionStartEpochMs"], sessionStartEpochMs) &&
+           sessionStartEpochMs == immutable_.sessionStartEpochMs;
+  }
+  return object["sessionStartEpochMs"].isNull();
 }
 
 bool SessionSyncUploader::buildProgressPatch(size_t& outputLength) {
@@ -1431,7 +1515,10 @@ bool SessionSyncUploader::service(
         status_.nextChunk = nextChunk_;
         status_.uploadedRecords = uploadedRecords_;
         portEXIT_CRITICAL(&mux_);
-        setState(SessionSyncState::UpdatingIndex);
+        setState(cloudManifest_.immutable.schemaVersion ==
+                         SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION
+                     ? SessionSyncState::PersistingSynced
+                     : SessionSyncState::UpdatingIndex);
       } else if (decision ==
                  SyncManifestDecision::UnsupportedCloudManifest) {
         beginFailure(SessionSyncError::UnsupportedCloudManifest);
@@ -1696,7 +1783,10 @@ bool SessionSyncUploader::service(
       uploadStartedAtValid_ = cloudManifest_.uploadStartedAtValid;
       if (decision == SyncManifestDecision::AlreadyComplete) {
         cloudAlreadyComplete_ = true;
-        setState(SessionSyncState::UpdatingIndex);
+        setState(cloudManifest_.immutable.schemaVersion ==
+                         SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION
+                     ? SessionSyncState::PersistingSynced
+                     : SessionSyncState::UpdatingIndex);
       } else if (decision == SyncManifestDecision::Resume &&
                  cloudManifest_.nextChunk == immutable_.chunkCount &&
                  cloudManifest_.uploadedRecords == immutable_.retainedCount) {

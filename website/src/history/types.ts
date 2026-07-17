@@ -1,5 +1,7 @@
 export const HISTORY_DEVICE_ID = 'PQ-3PH-001'
-export const HISTORY_SCHEMA_VERSION = 1
+export const HISTORY_LEGACY_MANIFEST_SCHEMA_VERSION = 1
+export const HISTORY_SCHEMA_VERSION = 2
+export const HISTORY_CHUNK_SCHEMA_VERSION = 1
 export const HISTORY_RECORD_FORMAT = 'PQR1'
 export const HISTORY_RECORD_BYTES = 4_432
 export const HISTORY_RECORDS_PER_CHUNK = 8
@@ -11,7 +13,7 @@ export type PersistentSessionState = 'Finalized' | 'RecoveredIncomplete'
 
 export interface HistoryIndexEntry {
   sessionKey: string
-  schemaVersion: 1
+  schemaVersion: 1 | 2
   state: 'complete'
   deviceId: typeof HISTORY_DEVICE_ID
   sessionId: bigint
@@ -27,6 +29,8 @@ export interface HistoryIndexEntry {
   chunkCount: number
   uploadStartedAt: number
   uploadCompletedAt: number
+  sessionTimeValid: boolean
+  sessionStartEpochMs: bigint | null
 }
 
 export interface MalformedHistoryEntry {
@@ -49,6 +53,11 @@ export interface SessionManifest extends HistoryIndexEntry {
   lastStm32Sequence: number
   sourceMetadataGeneration: bigint
   manifestCrc32c: string
+  sessionStartCaptureTimestampUs: bigint | null
+  sessionEndTimeValid: boolean
+  sessionEndEpochMs: bigint | null
+  sessionBootId: number | null
+  timeSource: 'ntp' | null
 }
 
 export interface SessionChunkMeta {

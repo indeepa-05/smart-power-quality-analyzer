@@ -18,15 +18,19 @@ import {
   chunkIndexForLogicalIndex,
   createHarmonicChartData,
   createTrendChartData,
+  formatCaptureLocalDateTime,
+  formatCaptureUtcIso,
+  formatTrendAxisTick,
   GRAPH_PAGE_SECTIONS,
   loadGraphTrendData,
   loadSelectedPacketHarmonics,
   isTrendMetricKey,
   metricDefinition,
   TREND_METRICS,
+  trendCrossesLocalDateBoundary,
   type GraphChunkCache,
   type GraphLoadProgress,
-  type ScalarTrendSummary,
+  type ResolvedScalarTrendSummary,
   type SelectedPacketHarmonicsData,
   type TrendChartPoint,
   type TrendMetricKey,
@@ -46,6 +50,10 @@ function isMetricChartPoint(value: unknown): value is TrendChartPoint {
     'logicalIndex' in value && typeof value.logicalIndex === 'string' &&
     'stm32Sequence' in value && typeof value.stm32Sequence === 'number' &&
     'metricValue' in value && typeof value.metricValue === 'number'
+    && 'timeAxisValue' in value && typeof value.timeAxisValue === 'number'
+    && 'packetEpochMs' in value &&
+      (value.packetEpochMs === null || typeof value.packetEpochMs === 'number')
+    && 'elapsedSeconds' in value && typeof value.elapsedSeconds === 'number'
   )
 }
 
@@ -64,6 +72,14 @@ function GraphTooltip({
   return (
     <div className="chart-tooltip">
       <strong>Logical {payloadValue.logicalIndex}</strong>
+      {payloadValue.packetEpochMs === null ? (
+        <span>Elapsed time {payloadValue.elapsedSeconds.toFixed(3)} s</span>
+      ) : (
+        <>
+          <span>{formatCaptureLocalDateTime(payloadValue.packetEpochMs)}</span>
+          <span>UTC {formatCaptureUtcIso(payloadValue.packetEpochMs)}</span>
+        </>
+      )}
       <span>STM32 sequence {payloadValue.stm32Sequence}</span>
       <span>{metricLabel}: {payloadValue.metricValue} {unit}</span>
     </div>
@@ -138,7 +154,7 @@ export function SessionGraphsPage({
 }) {
   const [manifest, setManifest] = useState<SessionManifest | null>(null)
   const [manifestError, setManifestError] = useState<string | null>(null)
-  const [summaries, setSummaries] = useState<ScalarTrendSummary[] | null>(null)
+  const [summaries, setSummaries] = useState<ResolvedScalarTrendSummary[] | null>(null)
   const [trendMetric, setTrendMetric] = useState<TrendMetricKey>('vRms')
   const [selectedPosition, setSelectedPosition] = useState(0)
   const [selectedPacket, setSelectedPacket] = useState<SelectedPacketHarmonicsData | null>(null)
@@ -330,6 +346,12 @@ export function SessionGraphsPage({
   }, [manifest, repository, selectedPosition, summaries])
 
   const selectedMetric = metricDefinition(trendMetric)
+  const actualTimeAvailable = summaries?.[0]?.packetEpochMs !== null &&
+    summaries?.[0]?.packetEpochMs !== undefined
+  const includeDateOnAxis = useMemo(
+    () => trendCrossesLocalDateBoundary(summaries ?? []),
+    [summaries],
+  )
   const trendChartData = useMemo<TrendChartPoint[]>(
     () => createTrendChartData(summaries ?? [], trendMetric),
     [summaries, trendMetric],
@@ -440,11 +462,30 @@ export function SessionGraphsPage({
                   </label>
                 </div>
                 <p className="graph-unit">Selected unit: <strong>{selectedMetric.unit}</strong></p>
-                <div className="chart-frame chart-frame-trend" role="img" aria-label={`${selectedMetric.label} by logical index`}>
+                {!actualTimeAvailable && (
+                  <p className="graph-time-notice" role="note">
+                    Actual capture time is unavailable for this session.
+                  </p>
+                )}
+                <p className="graph-axis-label">
+                  X-axis: {actualTimeAvailable ? 'Actual capture time (local)' : 'Elapsed time (s)'}
+                </p>
+                <div className="chart-frame chart-frame-trend" role="img" aria-label={`${selectedMetric.label} by ${actualTimeAvailable ? 'actual capture time' : 'elapsed time'}`}>
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={trendChartData} margin={{ top: 8, right: 16, bottom: 14, left: 4 }}>
                       <CartesianGrid stroke="#20384a" strokeDasharray="3 3" />
-                      <XAxis dataKey="logicalIndex" stroke="#87a1b4" minTickGap={32} />
+                      <XAxis
+                        dataKey="timeAxisValue"
+                        type="number"
+                        domain={['dataMin', 'dataMax']}
+                        stroke="#87a1b4"
+                        minTickGap={32}
+                        tickFormatter={(value: number) => formatTrendAxisTick(
+                          value,
+                          actualTimeAvailable,
+                          includeDateOnAxis,
+                        )}
+                      />
                       <YAxis stroke="#87a1b4" width={76} label={{ value: selectedMetric.unit, angle: -90, position: 'insideLeft', fill: '#87a1b4' }} />
                       <Tooltip
                         content={({ active, payload }) => (

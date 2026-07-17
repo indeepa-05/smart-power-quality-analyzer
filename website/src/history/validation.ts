@@ -1,6 +1,8 @@
 import { crc32c, formatCrc32c } from './crc32c'
 import {
   HISTORY_DEVICE_ID,
+  HISTORY_CHUNK_SCHEMA_VERSION,
+  HISTORY_LEGACY_MANIFEST_SCHEMA_VERSION,
   HISTORY_RECORD_BYTES,
   HISTORY_RECORD_FORMAT,
   HISTORY_RECORDS_PER_CHUNK,
@@ -17,7 +19,10 @@ const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/
 const CRC32C_PATTERN = /^[0-9A-F]{8}$/
 const UINT64_MAX = 18_446_744_073_709_551_615n
 const UINT32_MAX = 0xffff_ffff
-const MANIFEST_CANONICAL_BYTES = 112
+const MIN_NTP_EPOCH_MS = 1_704_067_200_000n
+const MAX_JAVASCRIPT_DATE_MS = 8_640_000_000_000_000n
+const LEGACY_MANIFEST_CANONICAL_BYTES = 112
+const MANIFEST_CANONICAL_BYTES = 144
 
 type UnknownRecord = Record<string, unknown>
 
@@ -126,6 +131,29 @@ function decimalValue(source: UnknownRecord, fieldName: string): bigint {
   return value
 }
 
+function supportedManifestSchema(source: UnknownRecord): 1 | 2 {
+  const value = integerValue(
+    source,
+    'schemaVersion',
+    HISTORY_LEGACY_MANIFEST_SCHEMA_VERSION,
+    HISTORY_SCHEMA_VERSION,
+  )
+  if (
+    value !== HISTORY_LEGACY_MANIFEST_SCHEMA_VERSION &&
+    value !== HISTORY_SCHEMA_VERSION
+  ) {
+    throw new HistoryValidationError('schemaVersion is not supported')
+  }
+  return value
+}
+
+function plausibleEpochValue(value: bigint, fieldName: string): bigint {
+  if (value < MIN_NTP_EPOCH_MS || value > MAX_JAVASCRIPT_DATE_MS) {
+    throw new HistoryValidationError(`${fieldName} is not a plausible NTP epoch`)
+  }
+  return value
+}
+
 function persistentStateValue(
   source: UnknownRecord,
 ): PersistentSessionState {
@@ -163,6 +191,7 @@ function validateSharedSessionFields(
   const lastLogicalIndex = decimalValue(source, 'lastLogicalIndex')
   const chunkCount = integerValue(source, 'chunkCount', 1, UINT32_MAX)
   const persistentState = persistentStateValue(source)
+  const schemaVersion = supportedManifestSchema(source)
   const truncated = booleanValue(source, 'truncated')
   const recoveredIncomplete = booleanValue(source, 'recoveredIncomplete')
 
@@ -191,9 +220,28 @@ function validateSharedSessionFields(
     )
   }
 
+  let sessionTimeValid = false
+  let sessionStartEpochMs: bigint | null = null
+  if (schemaVersion === HISTORY_SCHEMA_VERSION) {
+    sessionTimeValid = booleanValue(source, 'sessionTimeValid')
+    if (sessionTimeValid) {
+      sessionStartEpochMs = plausibleEpochValue(
+        decimalValue(source, 'sessionStartEpochMs'),
+        'sessionStartEpochMs',
+      )
+    } else if (source.sessionStartEpochMs !== undefined) {
+      const invalidEpoch = decimalValue(source, 'sessionStartEpochMs')
+      if (invalidEpoch !== 0n) {
+        throw new HistoryValidationError(
+          'sessionStartEpochMs must be zero when sessionTimeValid is false',
+        )
+      }
+    }
+  }
+
   return {
     sessionKey,
-    schemaVersion: literalInteger(source, 'schemaVersion', HISTORY_SCHEMA_VERSION),
+    schemaVersion,
     state: literalString(source, 'state', 'complete'),
     deviceId: literalString(source, 'deviceId', HISTORY_DEVICE_ID),
     sessionId,
@@ -209,6 +257,8 @@ function validateSharedSessionFields(
     chunkCount,
     uploadStartedAt: timestampValue(source, 'uploadStartedAt'),
     uploadCompletedAt: timestampValue(source, 'uploadCompletedAt'),
+    sessionTimeValid,
+    sessionStartEpochMs,
   }
 }
 
@@ -264,11 +314,15 @@ function writeUint64(view: DataView, offset: number, value: bigint): void {
 }
 
 export function calculateManifestCrc32c(manifest: SessionManifest): string {
-  const bytes = new Uint8Array(MANIFEST_CANONICAL_BYTES)
+  const canonicalBytes = manifest.schemaVersion ===
+    HISTORY_LEGACY_MANIFEST_SCHEMA_VERSION
+    ? LEGACY_MANIFEST_CANONICAL_BYTES
+    : MANIFEST_CANONICAL_BYTES
+  const bytes = new Uint8Array(canonicalBytes)
   const view = new DataView(bytes.buffer)
   bytes.set([0x50, 0x51, 0x4d, 0x49], 0) // PQMI
-  view.setUint16(4, 1, true)
-  view.setUint16(6, MANIFEST_CANONICAL_BYTES, true)
+  view.setUint16(4, manifest.schemaVersion, true)
+  view.setUint16(6, canonicalBytes, true)
   view.setUint32(8, manifest.schemaVersion, true)
   for (let index = 0; index < manifest.deviceId.length; index += 1) {
     bytes[12 + index] = manifest.deviceId.charCodeAt(index)
@@ -295,6 +349,19 @@ export function calculateManifestCrc32c(manifest: SessionManifest): string {
   view.setUint32(96, manifest.firstStm32Sequence, true)
   view.setUint32(100, manifest.lastStm32Sequence, true)
   writeUint64(view, 104, manifest.sourceMetadataGeneration)
+  if (manifest.schemaVersion === HISTORY_SCHEMA_VERSION) {
+    view.setUint8(112, manifest.sessionTimeValid ? 1 : 0)
+    view.setUint8(113, manifest.sessionEndTimeValid ? 1 : 0)
+    view.setUint8(114, manifest.timeSource === 'ntp' ? 1 : 0)
+    view.setUint32(116, manifest.sessionBootId ?? 0, true)
+    writeUint64(view, 120, manifest.sessionStartEpochMs ?? 0n)
+    writeUint64(
+      view,
+      128,
+      manifest.sessionStartCaptureTimestampUs ?? 0n,
+    )
+    writeUint64(view, 136, manifest.sessionEndEpochMs ?? 0n)
+  }
   return formatCrc32c(crc32c(bytes))
 }
 
@@ -341,6 +408,46 @@ export function parseSessionManifest(
       'sourceMetadataGeneration',
     ),
     manifestCrc32c: stringValue(source, 'manifestCrc32c'),
+    sessionStartCaptureTimestampUs: null,
+    sessionEndTimeValid: false,
+    sessionEndEpochMs: null,
+    sessionBootId: null,
+    timeSource: null,
+  }
+
+  if (manifest.schemaVersion === HISTORY_SCHEMA_VERSION) {
+    manifest.sessionStartCaptureTimestampUs = decimalValue(
+      source,
+      'sessionStartCaptureTimestampUs',
+    )
+    manifest.sessionEndTimeValid = booleanValue(source, 'sessionEndTimeValid')
+    manifest.sessionBootId = integerValue(
+      source,
+      'sessionBootId',
+      1,
+      UINT32_MAX,
+    )
+    manifest.timeSource = literalString(source, 'timeSource', 'ntp')
+    if (manifest.sessionEndTimeValid) {
+      manifest.sessionEndEpochMs = plausibleEpochValue(
+        decimalValue(source, 'sessionEndEpochMs'),
+        'sessionEndEpochMs',
+      )
+    } else if (source.sessionEndEpochMs !== undefined) {
+      throw new HistoryValidationError(
+        'sessionEndEpochMs must be omitted when sessionEndTimeValid is false',
+      )
+    }
+    if (
+      manifest.sessionTimeValid &&
+      manifest.sessionStartEpochMs !== null &&
+      manifest.sessionEndEpochMs !== null &&
+      manifest.sessionEndEpochMs < manifest.sessionStartEpochMs
+    ) {
+      throw new HistoryValidationError(
+        'sessionEndEpochMs cannot be before sessionStartEpochMs',
+      )
+    }
   }
 
   if (
@@ -423,7 +530,7 @@ export function parseSessionChunk(
       schemaVersion: literalInteger(
         meta,
         'schemaVersion',
-        HISTORY_SCHEMA_VERSION,
+        HISTORY_CHUNK_SCHEMA_VERSION,
       ),
       chunkIndex,
       firstLogicalIndex,

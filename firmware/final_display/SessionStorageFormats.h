@@ -125,7 +125,8 @@ enum class SessionStorageFormatError : uint8_t {
   BadGeometry,
   NonZeroReserved,
   MissingCommitMarker,
-  BadCrc
+  BadCrc,
+  BadTimeAnchor
 };
 
 enum class MetadataSelectionResult : uint8_t {

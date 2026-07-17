@@ -7,7 +7,9 @@
 #define SESSION_SYNC_PROTOCOL_HOST_TEST 0
 #endif
 
-constexpr uint32_t SESSION_SYNC_SCHEMA_VERSION = 1U;
+constexpr uint32_t SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION = 1U;
+constexpr uint32_t SESSION_SYNC_SCHEMA_VERSION = 2U;
+constexpr uint32_t SESSION_SYNC_CHUNK_SCHEMA_VERSION = 1U;
 constexpr uint32_t SESSION_SYNC_RECORDS_PER_CHUNK = 8U;
 constexpr uint32_t SESSION_SYNC_RECORD_BYTES = 4432U;
 constexpr uint32_t SESSION_SYNC_MAX_RAW_CHUNK_BYTES =
@@ -18,9 +20,11 @@ constexpr uint32_t SESSION_SYNC_BASE64_BUFFER_BYTES =
 constexpr uint32_t SESSION_SYNC_JSON_BUFFER_BYTES = 49152U;
 constexpr uint32_t SESSION_SYNC_SESSION_KEY_BYTES = 23U;
 constexpr uint32_t SESSION_SYNC_CHUNK_KEY_BYTES = 7U;
-constexpr uint32_t SESSION_SYNC_MANIFEST_CANONICAL_BYTES = 112U;
+constexpr uint32_t SESSION_SYNC_LEGACY_MANIFEST_CANONICAL_BYTES = 112U;
+constexpr uint32_t SESSION_SYNC_MANIFEST_CANONICAL_BYTES = 144U;
 constexpr uint32_t SESSION_SYNC_DEVICE_ID_BYTES = 16U;
 constexpr uint32_t SESSION_SYNC_MAX_CHUNK_INDEX = 999999U;
+constexpr uint64_t SESSION_SYNC_MIN_UNIX_EPOCH_MS = 1704067200000ULL;
 
 static_assert(SESSION_SYNC_MAX_RAW_CHUNK_BYTES == 35456U,
               "Eight encoded records must occupy 35456 bytes");
@@ -48,6 +52,11 @@ enum class SessionSyncProtocolError : uint8_t {
 enum class SyncManifestPersistentState : uint8_t {
   Finalized = 1,
   RecoveredIncomplete = 2
+};
+
+enum class SyncManifestTimeSource : uint8_t {
+  None = 0,
+  Ntp = 1
 };
 
 struct SyncChunkBounds {
@@ -80,6 +89,13 @@ struct SyncManifestImmutable {
   uint32_t firstStm32Sequence;
   uint32_t lastStm32Sequence;
   uint64_t sourceMetadataGeneration;
+  bool sessionTimeValid;
+  bool sessionEndTimeValid;
+  SyncManifestTimeSource timeSource;
+  uint32_t sessionBootId;
+  uint64_t sessionStartEpochMs;
+  uint64_t sessionStartCaptureTimestampUs;
+  uint64_t sessionEndEpochMs;
 };
 
 enum class SyncCloudManifestState : uint8_t {

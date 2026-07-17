@@ -3,7 +3,6 @@
 #include <esp32-hal-psram.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
-#include <esp_timer.h>
 
 namespace {
 
@@ -36,14 +35,17 @@ uint32_t boundedBatch(uint32_t occupancy) {
 
 }  // namespace
 
-bool SessionLogger::begin(SessionStorage& storage) {
+bool SessionLogger::begin(SessionStorage& storage,
+                          WallClockService& wallClock) {
   portENTER_CRITICAL(&mux_);
   if (initialized_) {
-    const bool sameStorage = storage_ == &storage;
+    const bool sameServices = storage_ == &storage &&
+                              wallClock_ == &wallClock;
     portEXIT_CRITICAL(&mux_);
-    return sameStorage;
+    return sameServices;
   }
   storage_ = &storage;
+  wallClock_ = &wallClock;
   portEXIT_CRITICAL(&mux_);
 
   if (!storage.isAvailable()) {
@@ -616,12 +618,15 @@ void SessionLogger::handleStartRequest() {
   bootId = bootId_;
   portEXIT_CRITICAL(&mux_);
 
+  const WallClockSnapshot startAnchor = wallClock_->capture(bootId);
   SessionStorageStartInfo startInfo{};
   const SessionStorageError result = storage_->startNewSession(
       interval,
       bootId,
-      static_cast<uint64_t>(esp_timer_get_time()),
-      startInfo);
+      startAnchor.uptimeUs,
+      startInfo,
+      startAnchor.unixEpochMs,
+      startAnchor.valid);
   if (result != SessionStorageError::None) {
     transitionToStorageError(result);
     return;
@@ -768,8 +773,16 @@ void SessionLogger::finishStopIfDrained() {
     return;
   }
 
+  uint32_t bootId;
+  portENTER_CRITICAL(&mux_);
+  bootId = bootId_;
+  portEXIT_CRITICAL(&mux_);
+  const WallClockSnapshot endAnchor = wallClock_->capture(bootId);
   const SessionStorageError result = storage_->finalizeSession(
-      dropped, static_cast<uint64_t>(esp_timer_get_time()));
+      dropped,
+      endAnchor.uptimeUs,
+      endAnchor.unixEpochMs,
+      endAnchor.valid);
   if (result != SessionStorageError::None) {
     transitionToStorageError(result);
     return;

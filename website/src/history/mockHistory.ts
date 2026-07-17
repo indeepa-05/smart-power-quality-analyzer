@@ -123,7 +123,7 @@ export function createPqr1Fixture(options: Pqr1FixtureOptions): Uint8Array {
 }
 
 function rawManifest(manifest: SessionManifest): Record<string, unknown> {
-  return {
+  const result: Record<string, unknown> = {
     schemaVersion: manifest.schemaVersion,
     state: manifest.state,
     deviceId: manifest.deviceId,
@@ -150,6 +150,19 @@ function rawManifest(manifest: SessionManifest): Record<string, unknown> {
     uploadCompletedAt: manifest.uploadCompletedAt,
     manifestCrc32c: manifest.manifestCrc32c,
   }
+  if (manifest.schemaVersion === 2) {
+    result.sessionTimeValid = manifest.sessionTimeValid
+    result.sessionStartEpochMs = (manifest.sessionStartEpochMs ?? 0n).toString()
+    result.sessionStartCaptureTimestampUs =
+      manifest.sessionStartCaptureTimestampUs?.toString()
+    result.sessionEndTimeValid = manifest.sessionEndTimeValid
+    result.sessionBootId = manifest.sessionBootId
+    result.timeSource = manifest.timeSource
+    if (manifest.sessionEndEpochMs !== null) {
+      result.sessionEndEpochMs = manifest.sessionEndEpochMs.toString()
+    }
+  }
+  return result
 }
 
 export interface DeterministicMockHistory {
@@ -188,6 +201,13 @@ export function createDeterministicMockHistory(): DeterministicMockHistory {
     lastStm32Sequence: 902,
     sourceMetadataGeneration: 7n,
     manifestCrc32c: '00000000',
+    sessionTimeValid: false,
+    sessionStartEpochMs: null,
+    sessionStartCaptureTimestampUs: null,
+    sessionEndTimeValid: false,
+    sessionEndEpochMs: null,
+    sessionBootId: null,
+    timeSource: null,
   }
   manifest.manifestCrc32c = calculateManifestCrc32c(manifest)
 
@@ -209,6 +229,8 @@ export function createDeterministicMockHistory(): DeterministicMockHistory {
     chunkCount: manifest.chunkCount,
     uploadStartedAt: manifest.uploadStartedAt,
     uploadCompletedAt: manifest.uploadCompletedAt,
+    sessionTimeValid: manifest.sessionTimeValid,
+    sessionStartEpochMs: manifest.sessionStartEpochMs,
   }
 
   const rawRecords = new Uint8Array(MOCK_RECORD_COUNT * HISTORY_RECORD_BYTES)
