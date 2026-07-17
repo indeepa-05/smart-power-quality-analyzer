@@ -14,7 +14,8 @@ constexpr uint32_t SESSION_METADATA_COMMIT_OFFSET = 252U;
 constexpr uint32_t SESSION_METADATA_COPY_A_OFFSET = 0x00000000U;
 constexpr uint32_t SESSION_METADATA_COPY_B_OFFSET = 0x00001000U;
 constexpr uint32_t SESSION_METADATA_SECTOR_BYTES = 0x00001000U;
-constexpr uint16_t SESSION_METADATA_FORMAT_VERSION = 1U;
+constexpr uint16_t SESSION_METADATA_LEGACY_FORMAT_VERSION = 1U;
+constexpr uint16_t SESSION_METADATA_FORMAT_VERSION = 2U;
 constexpr uint32_t SESSION_METADATA_COMMIT_MARKER = 0x4D43444DU;
 
 constexpr uint32_t SESSION_SEGMENT_HEADER_BYTES = 128U;
@@ -41,8 +42,10 @@ enum class PersistentSessionState : uint8_t {
 };
 
 enum class SessionSynchronizationState : uint8_t {
-  NotSynchronized = 0,
-  Synchronized
+  NotSynced = 0,
+  Synced = 1,
+  Uploading = 2,
+  SyncError = 3
 };
 
 enum SessionMetadataFlag : uint32_t {
@@ -68,6 +71,10 @@ constexpr uint32_t SESSION_METADATA_KNOWN_FLAGS =
 
 struct PersistentSessionMetadata {
   uint64_t generation;
+  // Frozen when synchronization first changes state. This keeps the cloud
+  // source generation stable while A/B metadata generations continue to
+  // advance for Uploading, SyncError, and Synced transitions.
+  uint64_t sourceMetadataGeneration;
   uint64_t sessionId;
   PersistentSessionState state;
   SessionSynchronizationState synchronizationState;
@@ -211,3 +218,12 @@ static_assert(SESSION_SEGMENT_HEADER_COMMIT_OFFSET + 4U ==
 static_assert(SESSION_DATA_SEGMENT_COUNT * SESSION_RECORDS_PER_SEGMENT ==
                   SESSION_MAX_RETAINED_RECORDS,
               "Stage 3 geometry must retain exactly 2674 records");
+static_assert(static_cast<uint8_t>(SessionSynchronizationState::NotSynced) ==
+                  0U &&
+                  static_cast<uint8_t>(
+                      SessionSynchronizationState::Synced) == 1U &&
+                  static_cast<uint8_t>(
+                      SessionSynchronizationState::Uploading) == 2U &&
+                  static_cast<uint8_t>(
+                      SessionSynchronizationState::SyncError) == 3U,
+              "Persistent synchronization-state values must remain stable");

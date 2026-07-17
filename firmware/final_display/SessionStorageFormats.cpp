@@ -41,8 +41,16 @@ constexpr uint32_t kMetadataSegmentHeaderSizeOffset = 174U;
 constexpr uint32_t kMetadataDataSegmentCountOffset = 176U;
 constexpr uint32_t kMetadataReserved1Offset = 178U;
 constexpr uint32_t kMetadataMaximumRecordsOffset = 180U;
-constexpr uint32_t kMetadataReservedBytesOffset = 184U;
-constexpr uint32_t kMetadataReservedBytesLength = 64U;
+constexpr uint32_t kMetadataSourceGenerationOffset = 184U;
+constexpr uint32_t kMetadataReservedBytesOffset = 192U;
+constexpr uint32_t kMetadataReservedBytesLength = 56U;
+
+static_assert(kMetadataSourceGenerationOffset + 8U ==
+                  kMetadataReservedBytesOffset,
+              "Source generation must occupy metadata bytes 184 through 191");
+static_assert(kMetadataReservedBytesOffset + kMetadataReservedBytesLength ==
+                  SESSION_METADATA_CRC_OFFSET,
+              "Metadata bytes 192 through 247 must remain reserved");
 
 constexpr uint32_t kSegmentMagicOffset = 0U;
 constexpr uint32_t kSegmentVersionOffset = 4U;
@@ -118,7 +126,7 @@ bool persistentStateValid(uint8_t state) {
 
 bool synchronizationStateValid(uint8_t state) {
   return state <=
-      static_cast<uint8_t>(SessionSynchronizationState::Synchronized);
+      static_cast<uint8_t>(SessionSynchronizationState::SyncError);
 }
 
 bool physicalIndexValidOrSentinel(uint16_t index) {
@@ -129,6 +137,7 @@ bool physicalIndexValidOrSentinel(uint16_t index) {
 bool metadataEqual(const PersistentSessionMetadata& left,
                    const PersistentSessionMetadata& right) {
   return left.generation == right.generation &&
+         left.sourceMetadataGeneration == right.sourceMetadataGeneration &&
          left.sessionId == right.sessionId && left.state == right.state &&
          left.synchronizationState == right.synchronizationState &&
          left.flags == right.flags &&
@@ -171,7 +180,8 @@ SessionStorageFormatError SessionStorageFormats::encodeMetadata(
   }
   if (!persistentStateValid(static_cast<uint8_t>(metadata.state)) ||
       !synchronizationStateValid(
-          static_cast<uint8_t>(metadata.synchronizationState))) {
+          static_cast<uint8_t>(metadata.synchronizationState)) ||
+      metadata.sourceMetadataGeneration > metadata.generation) {
     return SessionStorageFormatError::BadState;
   }
   if ((metadata.flags & ~SESSION_METADATA_KNOWN_FLAGS) != 0U) {
@@ -252,6 +262,8 @@ SessionStorageFormatError SessionStorageFormats::encodeMetadata(
             SESSION_DATA_SEGMENT_COUNT);
   writeLe32(destination + kMetadataMaximumRecordsOffset,
             SESSION_MAX_RETAINED_RECORDS);
+  writeLe64(destination + kMetadataSourceGenerationOffset,
+            metadata.sourceMetadataGeneration);
 
   writeLe32(destination + SESSION_METADATA_CRC_OFFSET,
             crc32c(destination, SESSION_METADATA_CRC_OFFSET));
@@ -275,24 +287,38 @@ SessionStorageFormatError SessionStorageFormats::validateMetadata(
       source[kMetadataMagicOffset + 3U] != 'D') {
     return SessionStorageFormatError::BadMagic;
   }
-  if (readLe16(source + kMetadataVersionOffset) !=
-      SESSION_METADATA_FORMAT_VERSION) {
+  const uint16_t formatVersion =
+      readLe16(source + kMetadataVersionOffset);
+  if (formatVersion != SESSION_METADATA_LEGACY_FORMAT_VERSION &&
+      formatVersion != SESSION_METADATA_FORMAT_VERSION) {
     return SessionStorageFormatError::UnsupportedVersion;
   }
   if (readLe16(source + kMetadataLengthOffset) !=
       SESSION_METADATA_ENTRY_BYTES) {
     return SessionStorageFormatError::BadLength;
   }
+  const uint8_t synchronizationState = source[kMetadataSyncStateOffset];
+  const bool legacySynchronizationStateValid =
+      formatVersion != SESSION_METADATA_LEGACY_FORMAT_VERSION ||
+      synchronizationState <=
+          static_cast<uint8_t>(SessionSynchronizationState::Synced);
   if (!persistentStateValid(source[kMetadataStateOffset]) ||
-      !synchronizationStateValid(source[kMetadataSyncStateOffset])) {
+      !synchronizationStateValid(synchronizationState) ||
+      !legacySynchronizationStateValid) {
     return SessionStorageFormatError::BadState;
   }
   if ((readLe32(source + kMetadataFlagsOffset) &
        ~SESSION_METADATA_KNOWN_FLAGS) != 0U) {
     return SessionStorageFormatError::BadFlags;
   }
+  const bool sourceGenerationValid =
+      (formatVersion != SESSION_METADATA_LEGACY_FORMAT_VERSION ||
+       bytesAreZero(source + kMetadataSourceGenerationOffset, 8U)) &&
+      readLe64(source + kMetadataSourceGenerationOffset) <=
+          readLe64(source + kMetadataGenerationOffset);
   if (!bytesAreZero(source + kMetadataReserved0Offset, 2U) ||
       !bytesAreZero(source + kMetadataReserved1Offset, 2U) ||
+      !sourceGenerationValid ||
       !bytesAreZero(source + kMetadataReservedBytesOffset,
                     kMetadataReservedBytesLength)) {
     return SessionStorageFormatError::NonZeroReserved;
@@ -345,7 +371,13 @@ SessionStorageFormatError SessionStorageFormats::decodeMetadata(
   }
 
   PersistentSessionMetadata decoded{};
+  const uint16_t formatVersion =
+      readLe16(source + kMetadataVersionOffset);
   decoded.generation = readLe64(source + kMetadataGenerationOffset);
+  decoded.sourceMetadataGeneration =
+      formatVersion == SESSION_METADATA_LEGACY_FORMAT_VERSION
+          ? 0U
+          : readLe64(source + kMetadataSourceGenerationOffset);
   decoded.sessionId = readLe64(source + kMetadataSessionIdOffset);
   decoded.state = static_cast<PersistentSessionState>(
       source[kMetadataStateOffset]);
@@ -679,10 +711,11 @@ void expect(bool condition, const char* name) {
 PersistentSessionMetadata sampleMetadata(uint64_t generation) {
   PersistentSessionMetadata metadata{};
   metadata.generation = generation;
+  metadata.sourceMetadataGeneration = 1U;
   metadata.sessionId = 7U;
   metadata.state = PersistentSessionState::Finalized;
   metadata.synchronizationState =
-      SessionSynchronizationState::NotSynchronized;
+      SessionSynchronizationState::NotSynced;
   metadata.flags = SessionMetadataHasRetainedRecords |
                    SessionMetadataStorageTruncated |
                    SessionMetadataFinalized;
@@ -709,11 +742,21 @@ PersistentSessionMetadata sampleMetadata(uint64_t generation) {
   return metadata;
 }
 
+void convertToLegacyV1(uint8_t* encodedMetadata) {
+  writeLe16(encodedMetadata + kMetadataVersionOffset,
+            SESSION_METADATA_LEGACY_FORMAT_VERSION);
+  memset(encodedMetadata + kMetadataSourceGenerationOffset, 0, 8U);
+  writeLe32(encodedMetadata + SESSION_METADATA_CRC_OFFSET,
+            SessionStorageFormats::crc32c(
+                encodedMetadata, SESSION_METADATA_CRC_OFFSET));
+}
+
 }  // namespace
 
 int main() {
   uint8_t metadataA[SESSION_METADATA_ENTRY_BYTES]{};
   uint8_t metadataB[SESSION_METADATA_ENTRY_BYTES]{};
+  uint8_t legacyMetadata[SESSION_METADATA_ENTRY_BYTES]{};
   PersistentSessionMetadata decoded{};
   PersistentSessionMetadata a = sampleMetadata(1U);
   PersistentSessionMetadata b = sampleMetadata(2U);
@@ -733,10 +776,68 @@ int main() {
   expect(SessionStorageFormats::decodeMetadata(
              metadataB, sizeof(metadataB), decoded) ==
              SessionStorageFormatError::Ok && metadataEqual(decoded, b),
-         "metadata decode");
+         "metadata v2 decode");
+  expect(decoded.sourceMetadataGeneration == 1U,
+         "metadata v2 source generation");
+
+  expect(SessionStorageFormats::encodeMetadata(
+             legacyMetadata, sizeof(legacyMetadata), a) ==
+             SessionStorageFormatError::Ok,
+         "legacy metadata preparation");
+  convertToLegacyV1(legacyMetadata);
+  PersistentSessionMetadata legacyDecoded{};
+  expect(SessionStorageFormats::decodeMetadata(
+             legacyMetadata, sizeof(legacyMetadata), legacyDecoded) ==
+             SessionStorageFormatError::Ok &&
+             legacyDecoded.generation == a.generation &&
+             legacyDecoded.sourceMetadataGeneration == 0U,
+         "legacy metadata v1 decode");
+
+  expect(static_cast<uint8_t>(SessionSynchronizationState::NotSynced) == 0U &&
+             static_cast<uint8_t>(SessionSynchronizationState::Synced) == 1U &&
+             static_cast<uint8_t>(SessionSynchronizationState::Uploading) == 2U &&
+             static_cast<uint8_t>(SessionSynchronizationState::SyncError) == 3U,
+         "synchronization-state persistent values");
+  bool synchronizationRoundTrip = true;
+  for (uint8_t state = 0U; state <= 3U; ++state) {
+    PersistentSessionMetadata transitionMetadata = a;
+    transitionMetadata.synchronizationState =
+        static_cast<SessionSynchronizationState>(state);
+    uint8_t transitionBytes[SESSION_METADATA_ENTRY_BYTES]{};
+    PersistentSessionMetadata transitionDecoded{};
+    if (SessionStorageFormats::encodeMetadata(
+            transitionBytes,
+            sizeof(transitionBytes),
+            transitionMetadata) != SessionStorageFormatError::Ok ||
+        SessionStorageFormats::decodeMetadata(
+            transitionBytes,
+            sizeof(transitionBytes),
+            transitionDecoded) != SessionStorageFormatError::Ok ||
+        transitionDecoded.synchronizationState !=
+            transitionMetadata.synchronizationState ||
+        transitionDecoded.sourceMetadataGeneration != 1U) {
+      synchronizationRoundTrip = false;
+      break;
+    }
+  }
+  expect(synchronizationRoundTrip,
+         "synchronization states preserve source generation");
+  PersistentSessionMetadata futureSource = b;
+  futureSource.sourceMetadataGeneration = b.generation + 1U;
+  expect(SessionStorageFormats::encodeMetadata(
+             legacyMetadata, sizeof(legacyMetadata), futureSource) ==
+             SessionStorageFormatError::BadState,
+         "future source generation rejected");
+  convertToLegacyV1(legacyMetadata);
 
   bool aValid = false;
   bool bValid = false;
+  expect(SessionStorageFormats::selectMetadataCopies(
+             legacyMetadata, sizeof(legacyMetadata),
+             metadataB, sizeof(metadataB),
+             decoded, aValid, bValid) == MetadataSelectionResult::CopyB &&
+             aValid && bValid && decoded.generation == 2U,
+         "mixed v1/v2 metadata selection");
   expect(SessionStorageFormats::selectMetadataCopies(
              metadataA, sizeof(metadataA), metadataB, sizeof(metadataB),
              decoded, aValid, bValid) == MetadataSelectionResult::CopyB &&

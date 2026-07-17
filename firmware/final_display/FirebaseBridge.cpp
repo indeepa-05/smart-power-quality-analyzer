@@ -6,9 +6,15 @@
 #include <WiFiClientSecure.h>
 
 #include "FirebaseConfig.h"
+#include "SessionLogger.h"
+#include "SessionStorage.h"
 
 #ifndef FIREBASE_VERBOSE_LOGGING
 #define FIREBASE_VERBOSE_LOGGING 0
+#endif
+
+#ifndef FIREBASE_SESSION_SYNC_ENABLED
+#define FIREBASE_SESSION_SYNC_ENABLED 1
 #endif
 
 #ifndef FIREBASE_INSECURE_TLS_TEST
@@ -26,7 +32,74 @@ constexpr uint32_t kInitialRetryDelayMs = 1000;
 constexpr uint32_t kMaximumRetryDelayMs = 60000;
 constexpr uint32_t kTokenRefreshMarginMs = 300000;
 constexpr uint32_t kHttpTimeoutMs = 5000;
+constexpr uint32_t kSessionHttpTimeoutMs = 15000;
 constexpr uint32_t kWorkerStackSize = 12288;
+constexpr uint32_t kWorkerNotificationLive = 1U << 0U;
+constexpr uint32_t kWorkerNotificationSync = 1U << 1U;
+constexpr uint32_t kWorkerNotificationCancel = 1U << 2U;
+
+bool deadlineReached(uint32_t nowMs, uint32_t deadlineMs) {
+  return deadlineMs == 0U ||
+         static_cast<int32_t>(nowMs - deadlineMs) >= 0;
+}
+
+uint32_t millisecondsUntil(uint32_t nowMs, uint32_t deadlineMs) {
+  return deadlineMs == 0U || deadlineReached(nowMs, deadlineMs)
+             ? 0U
+             : deadlineMs - nowMs;
+}
+
+class BoundedResponseStream : public Stream {
+ public:
+  BoundedResponseStream(char* destination, size_t capacity)
+      : destination_(destination), capacity_(capacity) {
+    if (destination_ != nullptr && capacity_ > 0U) {
+      destination_[0] = '\0';
+    }
+  }
+
+  size_t write(uint8_t value) override {
+    return write(&value, 1U);
+  }
+
+  size_t write(const uint8_t* source, size_t length) override {
+    if (source == nullptr) {
+      return 0U;
+    }
+    const size_t available =
+        capacity_ > storedLength_ + 1U
+            ? capacity_ - storedLength_ - 1U
+            : 0U;
+    const size_t copyLength = min(length, available);
+    if (copyLength > 0U && destination_ != nullptr) {
+      memcpy(destination_ + storedLength_, source, copyLength);
+      storedLength_ += copyLength;
+      destination_[storedLength_] = '\0';
+    }
+    totalLength_ += length;
+    if (copyLength != length) {
+      truncated_ = true;
+    }
+    // Report the full input as consumed so HTTPClient can drain its response.
+    return length;
+  }
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+  size_t storedLength() const { return storedLength_; }
+  size_t totalLength() const { return totalLength_; }
+  bool truncated() const { return truncated_; }
+
+ private:
+  char* destination_ = nullptr;
+  size_t capacity_ = 0U;
+  size_t storedLength_ = 0U;
+  size_t totalLength_ = 0U;
+  bool truncated_ = false;
+};
 
 void configureTls(WiFiClientSecure& client) {
 #if FIREBASE_INSECURE_TLS_TEST
@@ -135,11 +208,56 @@ bool FirebaseBridge::begin() {
   return true;
 }
 
+bool FirebaseBridge::begin(SessionStorage& storage, SessionLogger& logger) {
+  sessionStorage_ = &storage;
+  sessionLogger_ = &logger;
+  sessionSyncUploader_.attach(
+      storage, logger, FIREBASE_SESSION_SYNC_ENABLED != 0);
+  return begin();
+}
+
 void FirebaseBridge::submit(
     const LiveTelemetrySnapshot& snapshot) {
   if (snapshotQueue_ != nullptr) {
     xQueueOverwrite(snapshotQueue_, &snapshot);
+    notifyWorker(kWorkerNotificationLive);
   }
+}
+
+bool FirebaseBridge::requestSessionUpload() {
+#if !FIREBASE_SESSION_SYNC_ENABLED
+  return false;
+#else
+  if (!started_ || sessionStorage_ == nullptr || sessionLogger_ == nullptr) {
+    sessionSyncUploader_.recordRequestRejection(
+        SessionSyncError::FirebaseUnavailable);
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    sessionSyncUploader_.recordRequestRejection(
+        SessionSyncError::WifiUnavailable);
+    return false;
+  }
+  if (!sessionSyncUploader_.requestUpload()) {
+    return false;
+  }
+  notifyWorker(kWorkerNotificationSync);
+  return true;
+#endif
+}
+
+void FirebaseBridge::cancelSessionUpload() {
+#if FIREBASE_SESSION_SYNC_ENABLED
+  sessionSyncUploader_.requestCancellation();
+  notifyWorker(kWorkerNotificationCancel);
+#endif
+}
+
+SessionSyncStatus FirebaseBridge::getSessionSyncStatus() const {
+  SessionSyncStatus status = sessionSyncUploader_.getStatus();
+  status.wifiConnected = WiFi.status() == WL_CONNECTED;
+  status.firebaseAuthenticated = authenticated_;
+  return status;
 }
 
 bool FirebaseBridge::isAuthenticated() {
@@ -155,56 +273,63 @@ void FirebaseBridge::workerTaskEntry(void* context) {
 }
 
 void FirebaseBridge::workerTask() {
-  LiveTelemetrySnapshot snapshot{};
-
   for (;;) {
-    if (xQueueReceive(
-            snapshotQueue_,
-            &snapshot,
-            portMAX_DELAY) != pdTRUE) {
+    drainLatestSnapshot();
+    servicePendingLiveTelemetry();
+
+    bool historicalRequestPerformed = false;
+#if FIREBASE_SESSION_SYNC_ENABLED
+    const uint32_t syncNowMs = millis();
+    if (sessionSyncUploader_.hasPendingWork() &&
+        sessionSyncUploader_.nextServiceDelayMs(syncNowMs) == 0U) {
+      historicalRequestPerformed =
+          sessionSyncUploader_.service(*this, syncNowMs);
+    }
+#endif
+
+    // A historical step performs at most one RTDB transaction. Always check
+    // the latest-only live queue again before another historical step.
+    if (historicalRequestPerformed) {
+      drainLatestSnapshot();
+      servicePendingLiveTelemetry();
+    }
+
+    uint32_t waitMs = UINT32_MAX;
+    const uint32_t nowMs = millis();
+    if (liveSnapshotPending_) {
+      uint32_t liveDelayMs = nextLiveAttemptMs_ == 0U
+          ? 0U
+          : millisecondsUntil(nowMs, nextLiveAttemptMs_);
+      if (lastPublishMs_ != 0U) {
+        const uint32_t elapsedMs = nowMs - lastPublishMs_;
+        const uint32_t publishDelayMs =
+            elapsedMs >= kMinimumPublishIntervalMs
+                ? 0U
+                : kMinimumPublishIntervalMs - elapsedMs;
+        liveDelayMs = max(liveDelayMs, publishDelayMs);
+      }
+      waitMs = min(waitMs, liveDelayMs);
+    }
+#if FIREBASE_SESSION_SYNC_ENABLED
+    if (sessionSyncUploader_.hasPendingWork()) {
+      waitMs = min(
+          waitMs, sessionSyncUploader_.nextServiceDelayMs(nowMs));
+    }
+#endif
+    if (waitMs == 0U) {
+      taskYIELD();
       continue;
     }
 
-    for (;;) {
-      const uint32_t now = millis();
-      const uint32_t sinceLastPublish =
-          now - lastPublishMs_;
-
-      if (lastPublishMs_ != 0 &&
-          sinceLastPublish < kMinimumPublishIntervalMs) {
-        waitForLatest(
-            snapshot,
-            kMinimumPublishIntervalMs - sinceLastPublish);
-      }
-
-      if (WiFi.status() != WL_CONNECTED) {
-        const uint32_t delayMs = retryDelayMs_;
-        noteRetry();
-        waitForLatest(snapshot, delayMs);
-        continue;
-      }
-
-      if (!ensureAuthenticated()) {
-        const uint32_t delayMs = retryDelayMs_;
-        noteRetry();
-        waitForLatest(snapshot, delayMs);
-        continue;
-      }
-
-      // Replace the local copy with the newest pending snapshot,
-      // if one arrived while authentication was in progress.
-      xQueueReceive(snapshotQueue_, &snapshot, 0);
-
-      if (publish(snapshot)) {
-        lastPublishMs_ = millis();
-        resetRetry();
-        break;
-      }
-
-      const uint32_t delayMs = retryDelayMs_;
-      noteRetry();
-      waitForLatest(snapshot, delayMs);
-    }
+    uint32_t notificationValue = 0U;
+    const TickType_t waitTicks = waitMs == UINT32_MAX
+        ? portMAX_DELAY
+        : pdMS_TO_TICKS(waitMs);
+    xTaskNotifyWait(
+        0U,
+        UINT32_MAX,
+        &notificationValue,
+        waitTicks);
   }
 }
 
@@ -485,6 +610,150 @@ bool FirebaseBridge::publish(
   return success;
 }
 
+bool FirebaseBridge::performDatabaseRequest(
+    FirebaseDatabaseMethod method,
+    const char* relativePath,
+    const uint8_t* requestBody,
+    size_t requestLength,
+    const FirebaseDatabaseRequestOptions& options,
+    char* responseBody,
+    size_t responseCapacity,
+    FirebaseDatabaseResponse& response) {
+  response = FirebaseDatabaseResponse{};
+  const bool hasIfMatch =
+      options.ifMatch != nullptr && options.ifMatch[0] != '\0';
+  if (relativePath == nullptr || relativePath[0] == '\0' ||
+      strchr(relativePath, '?') != nullptr ||
+      strchr(relativePath, '#') != nullptr ||
+      strstr(relativePath, ".json") != nullptr ||
+      (hasIfMatch && options.printSilent) ||
+      (requestLength > 0U && requestBody == nullptr) ||
+      (responseCapacity > 0U && responseBody == nullptr)) {
+    response.httpStatus = -1;
+    lastHttpStatus_ = response.httpStatus;
+    return false;
+  }
+  if (responseBody != nullptr && responseCapacity > 0U) {
+    responseBody[0] = '\0';
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    response.httpStatus = -1;
+    lastHttpStatus_ = response.httpStatus;
+    return false;
+  }
+  if (!ensureAuthenticated()) {
+    response.httpStatus = lastHttpStatus_;
+    response.authenticationFailed = !authenticated_;
+    return false;
+  }
+
+  WiFiClientSecure client;
+  configureTls(client);
+
+  String url;
+  const size_t urlCapacity = strlen(FIREBASE_DATABASE_URL) +
+                             strlen(relativePath) +
+                             idToken_.length() + 32U;
+  if (!url.reserve(urlCapacity)) {
+    response.httpStatus = -1;
+    lastHttpStatus_ = response.httpStatus;
+    return false;
+  }
+  url = FIREBASE_DATABASE_URL;
+  while (url.endsWith("/")) {
+    url.remove(url.length() - 1U);
+  }
+  url += "/";
+  url += relativePath;
+  url += ".json?auth=";
+  url += idToken_;
+  if (options.printSilent) {
+    url += "&print=silent";
+  }
+
+  HTTPClient http;
+  if (!http.begin(client, url)) {
+    response.httpStatus = -1;
+    lastHttpStatus_ = response.httpStatus;
+    printHttpStatus(lastHttpStatus_);
+    return false;
+  }
+
+  http.setConnectTimeout(kHttpTimeoutMs);
+  http.setTimeout(kSessionHttpTimeoutMs);
+  http.setReuse(false);
+  http.addHeader("Content-Type", "application/json");
+  if (hasIfMatch) {
+    http.addHeader("If-Match", options.ifMatch);
+  }
+  if (options.requestEtag) {
+    static const char* responseHeaders[] = {"ETag"};
+    http.collectHeaders(responseHeaders, 1U);
+    http.addHeader("X-Firebase-ETag", "true");
+  }
+
+  switch (method) {
+    case FirebaseDatabaseMethod::Get:
+      response.httpStatus = http.GET();
+      break;
+    case FirebaseDatabaseMethod::Put:
+      response.httpStatus = http.PUT(
+          const_cast<uint8_t*>(requestBody), requestLength);
+      break;
+    case FirebaseDatabaseMethod::Patch:
+      response.httpStatus = http.PATCH(
+          const_cast<uint8_t*>(requestBody), requestLength);
+      break;
+    default:
+      response.httpStatus = -1;
+      break;
+  }
+  lastHttpStatus_ = response.httpStatus;
+  printHttpStatus(lastHttpStatus_);
+
+  if (options.requestEtag && http.hasHeader("ETag")) {
+    const String etag = http.header("ETag");
+    etag.toCharArray(response.etag, sizeof(response.etag));
+  }
+
+  // Conditional writes return JSON because print=silent is intentionally not
+  // allowed with If-Match. Drain that body before end() so the uploader can
+  // validate initial creation; final completion also retains its existing GET
+  // verification. Failed writes carry the Firebase diagnostic text.
+  const bool shouldReadResponse =
+      method == FirebaseDatabaseMethod::Get ||
+      hasIfMatch ||
+      response.httpStatus < 200 || response.httpStatus >= 300;
+  if (shouldReadResponse && responseBody != nullptr &&
+      responseCapacity > 0U && response.httpStatus > 0 &&
+      response.httpStatus != 204) {
+    BoundedResponseStream destination(responseBody, responseCapacity);
+    const int streamResult = http.writeToStream(&destination);
+    response.bodyLength = destination.storedLength();
+    response.bodyTruncated = destination.truncated();
+    if (streamResult < 0 &&
+        response.httpStatus >= 200 && response.httpStatus < 300) {
+      // A response-body transport failure is retryable. Keep capacity
+      // truncation distinct so an actually oversized cloud document remains
+      // a terminal schema/size error.
+      response.httpStatus = streamResult;
+      response.bodyTruncated = false;
+      lastHttpStatus_ = response.httpStatus;
+      printHttpStatus(lastHttpStatus_);
+    } else if (streamResult < 0) {
+      // Preserve the original Firebase 4xx/5xx status for classification even
+      // if its optional diagnostic body cannot be read completely.
+      response.bodyTruncated = true;
+    }
+  }
+
+  if (response.httpStatus == 401) {
+    authenticated_ = false;
+  }
+  http.end();
+  return response.httpStatus > 0;
+}
+
 bool FirebaseBridge::tokenNeedsRefresh() const {
   if (!authenticated_ ||
       tokenLifetimeSeconds_ == 0) {
@@ -502,43 +771,56 @@ bool FirebaseBridge::tokenNeedsRefresh() const {
   return millis() - tokenIssuedAtMs_ >= refreshAtMs;
 }
 
-void FirebaseBridge::waitForLatest(
-    LiveTelemetrySnapshot& snapshot,
-    uint32_t delayMs) {
-  const uint32_t startedAtMs = millis();
-  LiveTelemetrySnapshot latest{};
-
-  for (;;) {
-    const uint32_t elapsedMs =
-        millis() - startedAtMs;
-
-    if (elapsedMs >= delayMs) {
-      break;
-    }
-
-    const uint32_t remainingMs =
-        delayMs - elapsedMs;
-
-    TickType_t waitTicks =
-        pdMS_TO_TICKS(remainingMs);
-
-    if (waitTicks == 0) {
-      waitTicks = 1;
-    }
-
-    if (xQueueReceive(
-            snapshotQueue_,
-            &latest,
-            waitTicks) == pdTRUE) {
-      snapshot = latest;
-    }
+bool FirebaseBridge::servicePendingLiveTelemetry() {
+  if (!liveSnapshotPending_) {
+    return false;
   }
 
-  while (xQueueReceive(
-             snapshotQueue_,
-             &latest,
-             0) == pdTRUE) {
-    snapshot = latest;
+  const uint32_t nowMs = millis();
+  if ((nextLiveAttemptMs_ != 0U &&
+       !deadlineReached(nowMs, nextLiveAttemptMs_)) ||
+      (lastPublishMs_ != 0U &&
+       nowMs - lastPublishMs_ < kMinimumPublishIntervalMs)) {
+    return false;
+  }
+
+  if (WiFi.status() != WL_CONNECTED || !ensureAuthenticated()) {
+    const uint32_t delayMs = retryDelayMs_;
+    noteRetry();
+    nextLiveAttemptMs_ = millis() + delayMs;
+    return true;
+  }
+
+  // Authentication can take long enough for a newer packet to arrive.
+  drainLatestSnapshot();
+  if (publish(pendingSnapshot_)) {
+    lastPublishMs_ = millis();
+    nextLiveAttemptMs_ = 0U;
+    liveSnapshotPending_ = false;
+    resetRetry();
+    return true;
+  }
+
+  const uint32_t delayMs = retryDelayMs_;
+  noteRetry();
+  nextLiveAttemptMs_ = millis() + delayMs;
+  return true;
+}
+
+void FirebaseBridge::drainLatestSnapshot() {
+  if (snapshotQueue_ == nullptr) {
+    return;
+  }
+  LiveTelemetrySnapshot latest{};
+  while (xQueueReceive(snapshotQueue_, &latest, 0) == pdTRUE) {
+    pendingSnapshot_ = latest;
+    liveSnapshotPending_ = true;
+  }
+}
+
+void FirebaseBridge::notifyWorker(uint32_t notificationBits) {
+  if (workerTaskHandle_ != nullptr) {
+    xTaskNotify(workerTaskHandle_, notificationBits, eSetBits);
   }
 }
 

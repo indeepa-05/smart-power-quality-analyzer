@@ -1,3 +1,4 @@
+#include "TestConsoleConfig.h"
 #include "WiFiManager.h"
 #include <TFT_eSPI.h> 
 #include <SPI.h>
@@ -9,10 +10,6 @@
 #include "SessionStorage.h"
 #include "FlashRecordCodec.h"
 #include <esp_timer.h>
-
-#ifndef SESSION_STORAGE_TEST_CONSOLE
-#define SESSION_STORAGE_TEST_CONSOLE 0
-#endif
 
 // --- UART Pin Definitions for STM32 ---
 #define STM_RX_PIN 6 // Connect to STM32 TX
@@ -140,11 +137,14 @@ bool startLoggingSession();
 bool requestLoggingStop();
 void synchronizeLoggingState();
 
-#if SESSION_STORAGE_TEST_CONSOLE
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
 void processSessionStorageTestConsole();
 void printSessionStorageTestStatus();
 void printSessionStorageTestHelp();
 void reportSessionStorageTestStateChange();
+#if SESSION_SYNC_TEST_CONSOLE
+void printSessionSyncTestStatus();
+#endif
 #endif
 
 // --- Hardware Interrupts & Inputs ---
@@ -213,7 +213,7 @@ void synchronizeLoggingState() {
     }
 }
 
-#if SESSION_STORAGE_TEST_CONSOLE
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
 const char* sessionLoggerStateText(SessionLoggerState state) {
     switch (state) {
         case SessionLoggerState::Disabled: return "Disabled";
@@ -249,7 +249,50 @@ void printSessionStorageTestHelp() {
     Serial.println("  L = start, S = stop and drain, P = status");
     Serial.println("  C = arm retained-session clear, Y = confirm clear");
     Serial.println("  V = validate/re-scan retained storage, H = help");
+#if SESSION_SYNC_TEST_CONSOLE
+    Serial.println("Stage 4 session sync test console:");
+    Serial.println("  U = start/resume upload, X = cancel upload, Q = sync status");
+#endif
 }
+
+#if SESSION_SYNC_TEST_CONSOLE
+bool sessionSyncOperationActive(SessionSyncState state) {
+    return state != SessionSyncState::Disabled &&
+           state != SessionSyncState::Idle &&
+           state != SessionSyncState::Cancelled &&
+           state != SessionSyncState::Complete &&
+           state != SessionSyncState::Error;
+}
+
+void printSessionSyncTestStatus() {
+    const SessionSyncStatus sync = firebaseBridge.getSessionSyncStatus();
+    const SessionStorageStatus storage = sessionStorage.getStatus();
+
+    Serial.println("Stage 4 sync status:");
+    Serial.printf("  state/session key: %u/%s\n",
+                  static_cast<unsigned>(sync.state),
+                  sync.sessionKey[0] != '\0' ? sync.sessionKey : "none");
+    Serial.printf("  chunks next/total, records uploaded/retained: %u/%u, %llu/%llu\n",
+                  static_cast<unsigned>(sync.nextChunk),
+                  static_cast<unsigned>(sync.chunkCount),
+                  static_cast<unsigned long long>(sync.uploadedRecords),
+                  static_cast<unsigned long long>(sync.retainedRecords));
+    Serial.printf("  retries/HTTP/error/local sync: %u/%d/%u/%u\n",
+                  static_cast<unsigned>(sync.retryCount),
+                  sync.lastHttpStatus,
+                  static_cast<unsigned>(sync.lastError),
+                  static_cast<unsigned>(sync.localSynchronizationState));
+    Serial.printf("  Wi-Fi/authenticated/reader/cancel/buffers: %s/%s/%s/%s/%s\n",
+                  sync.wifiConnected ? "yes" : "no",
+                  sync.firebaseAuthenticated ? "yes" : "no",
+                  sync.readerOpen ? "yes" : "no",
+                  sync.cancellationRequested ? "yes" : "no",
+                  sync.psramBuffersAllocated ? "yes" : "no");
+    Serial.printf("  storage recovery blocked/persistent state: %s/%u\n",
+                  storage.recoveryBlocked ? "yes" : "no",
+                  static_cast<unsigned>(storage.persistentSessionState));
+}
+#endif
 
 void printSessionStorageTestStatus() {
     const SessionLoggerStatus logger = sessionLogger.getStatus();
@@ -369,6 +412,13 @@ void processSessionStorageTestConsole() {
                 break;
             case 'c':
             case 'C':
+#if SESSION_SYNC_TEST_CONSOLE
+                if (sessionSyncOperationActive(
+                        firebaseBridge.getSessionSyncStatus().state)) {
+                    Serial.println("Stage 3 retained-session clear blocked while sync is active");
+                    break;
+                }
+#endif
                 clearArmed = true;
                 clearDeadlineMs = millis() + clearConfirmationWindowMs;
                 Serial.println("Stage 3 retained-session clear armed; press Y within 5 seconds");
@@ -380,6 +430,14 @@ void processSessionStorageTestConsole() {
                     clearArmed = false;
                     Serial.println("Stage 3 retained-session clear not armed");
                 } else {
+#if SESSION_SYNC_TEST_CONSOLE
+                    if (sessionSyncOperationActive(
+                            firebaseBridge.getSessionSyncStatus().state)) {
+                        clearArmed = false;
+                        Serial.println("Stage 3 retained-session clear blocked while sync is active");
+                        break;
+                    }
+#endif
                     clearArmed = false;
                     Serial.println(sessionLogger.clearRetainedSession()
                                        ? "Stage 3 retained-session clear requested"
@@ -388,10 +446,34 @@ void processSessionStorageTestConsole() {
                 break;
             case 'v':
             case 'V':
+#if SESSION_SYNC_TEST_CONSOLE
+                if (sessionSyncOperationActive(
+                        firebaseBridge.getSessionSyncStatus().state)) {
+                    Serial.println("Stage 3 retained-storage re-scan blocked while sync is active");
+                    break;
+                }
+#endif
                 Serial.println(sessionLogger.rescanRetainedStorage()
                                    ? "Stage 3 retained-storage re-scan requested"
                                    : "Stage 3 retained-storage re-scan failed");
                 break;
+#if SESSION_SYNC_TEST_CONSOLE
+            case 'u':
+            case 'U':
+                Serial.println(firebaseBridge.requestSessionUpload()
+                                   ? "Stage 4 sync requested"
+                                   : "Stage 4 sync request rejected");
+                break;
+            case 'x':
+            case 'X':
+                firebaseBridge.cancelSessionUpload();
+                Serial.println("Stage 4 upload cancellation requested");
+                break;
+            case 'q':
+            case 'Q':
+                printSessionSyncTestStatus();
+                break;
+#endif
             case 'h':
             case 'H':
                 printSessionStorageTestHelp();
@@ -1432,8 +1514,8 @@ void setup(void) {
   Serial1.setTimeout(10);
   Serial1.begin(921600, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
   sessionLogger.begin(sessionStorage);
-  firebaseBridge.begin();
-#if SESSION_STORAGE_TEST_CONSOLE
+  firebaseBridge.begin(sessionStorage, sessionLogger);
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
   printSessionStorageTestHelp();
 #endif
 }
@@ -1632,7 +1714,7 @@ void loop() {
     // 1. Process Incoming Packets over RX0 & Trigger Graph/Text Updates
     synchronizeLoggingState();
     readUART();
-#if SESSION_STORAGE_TEST_CONSOLE
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
     processSessionStorageTestConsole();
 #endif
 
