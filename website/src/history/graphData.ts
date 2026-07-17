@@ -51,12 +51,22 @@ export interface ScalarTrendSummary extends WaveformPacketScalars {
   logicalIndex: bigint
   captureTimestampUs: bigint
   stm32Sequence: number
+  bootId: number
+}
+
+export interface ResolvedScalarTrendSummary extends ScalarTrendSummary {
+  timeAxisValue: number
+  packetEpochMs: bigint | null
+  elapsedSeconds: number
 }
 
 export interface TrendChartPoint {
   logicalIndex: string
   stm32Sequence: number
   metricValue: number
+  timeAxisValue: number
+  packetEpochMs: number | null
+  elapsedSeconds: number
 }
 
 export interface HarmonicChartPoint {
@@ -108,6 +118,15 @@ export interface GraphTrendLoadOptions {
   yieldControl?: () => Promise<void>
 }
 
+export class HistoricalTimestampError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'HistoricalTimestampError'
+  }
+}
+
+const MAX_JAVASCRIPT_DATE_MS = 8_640_000_000_000_000n
+
 function defaultYieldControl(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
@@ -133,6 +152,7 @@ export function extractScalarTrendSummary(
     logicalIndex: record.metadata.logicalRecordIndex,
     captureTimestampUs: record.metadata.captureTimestampUs,
     stm32Sequence: record.metadata.stm32Sequence,
+    bootId: record.metadata.bootId,
     ...record.packet.metrics,
   }
 }
@@ -150,14 +170,147 @@ export function extractSelectedPacketHarmonics(
 }
 
 export function createTrendChartData(
-  summaries: ReadonlyArray<ScalarTrendSummary>,
+  summaries: ReadonlyArray<ResolvedScalarTrendSummary>,
   metric: TrendMetricKey,
 ): TrendChartPoint[] {
   return summaries.map((summary) => ({
     logicalIndex: summary.logicalIndex.toString(),
     stm32Sequence: summary.stm32Sequence,
     metricValue: summary[metric],
+    timeAxisValue: summary.timeAxisValue,
+    packetEpochMs: summary.packetEpochMs === null
+      ? null
+      : Number(summary.packetEpochMs),
+    elapsedSeconds: summary.elapsedSeconds,
   }))
+}
+
+export function resolveHistoricalTimestamps(
+  manifest: SessionManifest,
+  summaries: ReadonlyArray<ScalarTrendSummary>,
+): ResolvedScalarTrendSummary[] {
+  if (summaries.length === 0) return []
+  const anchored = manifest.sessionTimeValid
+  const startEpochMs = manifest.sessionStartEpochMs
+  const startCaptureUs = manifest.sessionStartCaptureTimestampUs
+  const anchorBootId = manifest.sessionBootId
+  if (
+    anchored &&
+    (startEpochMs === null || startCaptureUs === null || anchorBootId === null)
+  ) {
+    throw new HistoricalTimestampError(
+      'The session time anchor is incomplete.',
+    )
+  }
+  const anchorEpochMs = startEpochMs ?? 0n
+  const anchorCaptureUs = startCaptureUs ?? 0n
+  const requiredBootId = anchorBootId ?? 0
+
+  const firstCaptureUs = summaries[0].captureTimestampUs
+  let previousCaptureUs: bigint | null = null
+  return summaries.map((summary) => {
+    if (
+      previousCaptureUs !== null &&
+      summary.captureTimestampUs < previousCaptureUs
+    ) {
+      throw new HistoricalTimestampError(
+        `Capture timestamps are not monotonic at logical index ${summary.logicalIndex.toString()}.`,
+      )
+    }
+    previousCaptureUs = summary.captureTimestampUs
+    if (!anchored) {
+      if (summary.captureTimestampUs < firstCaptureUs) {
+        throw new HistoricalTimestampError(
+          `Capture timestamp precedes the first retained packet at logical index ${summary.logicalIndex.toString()}.`,
+        )
+      }
+      const elapsedSeconds = Number(
+        summary.captureTimestampUs - firstCaptureUs,
+      ) / 1_000_000
+      return {
+        ...summary,
+        timeAxisValue: elapsedSeconds,
+        packetEpochMs: null,
+        elapsedSeconds,
+      }
+    }
+
+    if (summary.bootId !== requiredBootId) {
+      throw new HistoricalTimestampError(
+        `Record boot ID does not match the session time anchor at logical index ${summary.logicalIndex.toString()}.`,
+      )
+    }
+    if (summary.captureTimestampUs < anchorCaptureUs) {
+      throw new HistoricalTimestampError(
+        `Capture timestamp is before the session anchor at logical index ${summary.logicalIndex.toString()}.`,
+      )
+    }
+    const elapsedUs = summary.captureTimestampUs - anchorCaptureUs
+    const packetEpochMs = anchorEpochMs + elapsedUs / 1_000n
+    if (packetEpochMs > MAX_JAVASCRIPT_DATE_MS) {
+      throw new HistoricalTimestampError(
+        `Calculated capture time exceeds the JavaScript Date range at logical index ${summary.logicalIndex.toString()}.`,
+      )
+    }
+    const timeAxisValue = Number(packetEpochMs)
+    if (!Number.isFinite(new Date(timeAxisValue).getTime())) {
+      throw new HistoricalTimestampError(
+        `Calculated capture time is invalid at logical index ${summary.logicalIndex.toString()}.`,
+      )
+    }
+    return {
+      ...summary,
+      timeAxisValue,
+      packetEpochMs,
+      elapsedSeconds: Number(elapsedUs) / 1_000_000,
+    }
+  })
+}
+
+export function trendCrossesLocalDateBoundary(
+  summaries: ReadonlyArray<ResolvedScalarTrendSummary>,
+): boolean {
+  const firstEpoch = summaries[0]?.packetEpochMs
+  const lastEpoch = summaries[summaries.length - 1]?.packetEpochMs
+  if (firstEpoch === null || firstEpoch === undefined ||
+      lastEpoch === null || lastEpoch === undefined) return false
+  const first = new Date(Number(firstEpoch))
+  const last = new Date(Number(lastEpoch))
+  return first.getFullYear() !== last.getFullYear() ||
+    first.getMonth() !== last.getMonth() ||
+    first.getDate() !== last.getDate()
+}
+
+export function formatTrendAxisTick(
+  value: number,
+  actualTime: boolean,
+  includeDate: boolean,
+): string {
+  if (!actualTime) return `${value.toFixed(value < 10 ? 1 : 0)}`
+  return new Intl.DateTimeFormat(undefined, includeDate
+    ? {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }
+    : {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }).format(new Date(value))
+}
+
+export function formatCaptureLocalDateTime(epochMs: number): string {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+  }).format(new Date(epochMs))
+}
+
+export function formatCaptureUtcIso(epochMs: number): string {
+  return new Date(epochMs).toISOString()
 }
 
 export function createHarmonicChartData(
@@ -207,7 +360,7 @@ export function findTrendPositionByLogicalIndex(
 
 export async function loadGraphTrendData(
   options: GraphTrendLoadOptions,
-): Promise<ScalarTrendSummary[]> {
+): Promise<ResolvedScalarTrendSummary[]> {
   const { repository, manifest, signal, onProgress } = options
   const yieldControl = options.yieldControl ?? defaultYieldControl
   const summaries: ScalarTrendSummary[] = []
@@ -257,8 +410,9 @@ export async function loadGraphTrendData(
     ) {
       throw new Error('Validated trend range differs from the manifest')
     }
+    const resolved = resolveHistoricalTimestamps(manifest, summaries)
     report('complete', manifest.chunkCount)
-    return summaries
+    return resolved
   } catch (error) {
     if (
       error instanceof HistoryPipelineCancelledError ||

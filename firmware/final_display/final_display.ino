@@ -9,6 +9,7 @@
 #include "SessionLogger.h"
 #include "SessionStorage.h"
 #include "FlashRecordCodec.h"
+#include "WallClockService.h"
 #include <esp_timer.h>
 
 // --- UART Pin Definitions for STM32 ---
@@ -50,6 +51,7 @@ WaveformPacket_t pkt;
 FirebaseBridge firebaseBridge;
 SessionLogger sessionLogger;
 SessionStorage sessionStorage;
+WallClockService wallClockService;
 
 // --- Timing Globals ---
 uint32_t lastUIUpdate = 0;
@@ -297,6 +299,7 @@ void printSessionSyncTestStatus() {
 void printSessionStorageTestStatus() {
     const SessionLoggerStatus logger = sessionLogger.getStatus();
     const SessionStorageStatus storage = sessionStorage.getStatus();
+    const WallClockServiceStatus wallClock = wallClockService.getStatus();
 
     Serial.println("Stage 3 status:");
     Serial.print("  runtime state: ");
@@ -314,6 +317,19 @@ void printSessionStorageTestStatus() {
     Serial.printf("  session/interval: %llu/%u s\n",
                   static_cast<unsigned long long>(logger.sessionId),
                   static_cast<unsigned>(logger.selectedIntervalSeconds));
+    Serial.printf("  wall clock configured/valid/current UTC ms: %s/%s/%llu\n",
+                  wallClock.sntpConfigured ? "yes" : "no",
+                  wallClock.systemClockValid ? "yes" : "no",
+                  static_cast<unsigned long long>(wallClock.currentUnixEpochMs));
+    Serial.printf("  start anchor valid/epoch/uptime/boot: %s/%llu/%llu/%u\n",
+                  storage.startWallClockValid ? "yes" : "no",
+                  static_cast<unsigned long long>(storage.startWallClockUnixMs),
+                  static_cast<unsigned long long>(storage.startUptimeUs),
+                  static_cast<unsigned>(storage.bootId));
+    Serial.printf("  end anchor valid/epoch/uptime: %s/%llu/%llu\n",
+                  storage.endWallClockValid ? "yes" : "no",
+                  static_cast<unsigned long long>(storage.endWallClockUnixMs),
+                  static_cast<unsigned long long>(storage.endUptimeUs));
     Serial.printf("  FIFO occupancy/high-water/capacity: %u/%u/%u\n",
                   static_cast<unsigned>(logger.fifoOccupancy),
                   static_cast<unsigned>(logger.fifoHighWaterMark),
@@ -1507,13 +1523,14 @@ void setup(void) {
   my_lcd.init();
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
+  wallClockService.begin();
   sessionStorage.begin();
   // Recovery may scan the entire pqlog ring. Start the STM32 UART only after
   // that scan so its finite RX buffer cannot overflow during boot recovery.
   Serial1.setRxBufferSize(8192);
   Serial1.setTimeout(10);
   Serial1.begin(921600, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
-  sessionLogger.begin(sessionStorage);
+  sessionLogger.begin(sessionStorage, wallClockService);
   firebaseBridge.begin(sessionStorage, sessionLogger);
 #if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
   printSessionStorageTestHelp();
@@ -1714,6 +1731,7 @@ void loop() {
     // 1. Process Incoming Packets over RX0 & Trigger Graph/Text Updates
     synchronizeLoggingState();
     readUART();
+    wallClockService.service();
 #if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
     processSessionStorageTestConsole();
 #endif

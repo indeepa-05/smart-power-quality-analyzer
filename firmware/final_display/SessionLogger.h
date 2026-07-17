@@ -7,10 +7,11 @@
 #include "RamPacketFifo.h"
 #include "SessionStorage.h"
 #include "SessionTypes.h"
+#include "WallClockService.h"
 
 class SessionLogger {
  public:
-  bool begin(SessionStorage& storage);
+  bool begin(SessionStorage& storage, WallClockService& wallClock);
   bool startSession(uint32_t flushIntervalSeconds);
   bool submitValidatedPacket(const uint8_t* packetBytes,
                              size_t packetLength,
@@ -57,6 +58,7 @@ class SessionLogger {
 
   RamPacketFifo fifo_;
   SessionStorage* storage_ = nullptr;
+  WallClockService* wallClock_ = nullptr;
   TaskHandle_t workerTaskHandle_ = nullptr;
   uint8_t* packetCopyBuffer_ = nullptr;
   uint8_t* encodedRecordBuffer_ = nullptr;

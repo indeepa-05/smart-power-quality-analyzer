@@ -4,6 +4,8 @@
 #include <esp_heap_caps.h>
 #include <string.h>
 
+#include "WallClockTypes.h"
+
 namespace {
 
 constexpr esp_partition_type_t kPqlogType =
@@ -281,6 +283,15 @@ SessionStorageError SessionStorage::startNewSession(
     setError(SessionStorageError::InvalidInterval);
     return SessionStorageError::InvalidInterval;
   }
+  const WallClockSnapshot startAnchor{
+      startWallClockValid ? startWallClockUnixMs : 0U,
+      startUptimeUs,
+      bootId,
+      startWallClockValid};
+  if (!HistoricalTime::isValidSnapshot(startAnchor)) {
+    setError(SessionStorageError::InvalidTimeAnchor);
+    return SessionStorageError::InvalidTimeAnchor;
+  }
 
   portENTER_CRITICAL(&mux_);
   const bool available = status_.available;
@@ -423,6 +434,22 @@ SessionStorageError SessionStorage::finalizeSession(
   if (!prepared || next.state != PersistentSessionState::Stopping) {
     setError(SessionStorageError::InvalidPersistentState);
     return SessionStorageError::InvalidPersistentState;
+  }
+  const WallClockSnapshot startAnchor{
+      (next.flags & SessionMetadataStartWallTimeValid) != 0U
+          ? next.startWallClockUnixMs
+          : 0U,
+      next.startUptimeUs,
+      next.bootId,
+      (next.flags & SessionMetadataStartWallTimeValid) != 0U};
+  const WallClockSnapshot endAnchor{
+      endWallClockValid ? endWallClockUnixMs : 0U,
+      endUptimeUs,
+      next.bootId,
+      endWallClockValid};
+  if (!HistoricalTime::isValidEndSnapshot(startAnchor, endAnchor)) {
+    setError(SessionStorageError::InvalidTimeAnchor);
+    return SessionStorageError::InvalidTimeAnchor;
   }
   if (next.retainedRecordCount > SESSION_STORAGE_MAX_RECORDS ||
       next.totalStoredRecords < next.retainedRecordCount ||
@@ -904,8 +931,15 @@ RetainedSessionInfo SessionStorage::getRetainedSessionInfo() const {
   info.synchronizationState = metadata_.synchronizationState;
   info.selectedIntervalSeconds =
       metadata_.selectedFlushIntervalSeconds;
+  info.bootId = metadata_.bootId;
   info.startUptimeUs = metadata_.startUptimeUs;
   info.endUptimeUs = metadata_.endUptimeUs;
+  info.startWallClockUnixMs = metadata_.startWallClockUnixMs;
+  info.endWallClockUnixMs = metadata_.endWallClockUnixMs;
+  info.startWallClockValid =
+      (metadata_.flags & SessionMetadataStartWallTimeValid) != 0U;
+  info.endWallClockValid =
+      (metadata_.flags & SessionMetadataEndWallTimeValid) != 0U;
   info.firstRetainedLogicalIndex =
       metadata_.firstRetainedLogicalIndex;
   info.lastRetainedLogicalIndex = metadata_.lastRetainedLogicalIndex;
@@ -2289,6 +2323,12 @@ void SessionStorage::applyMetadataToStatusLocked() {
   status_.bootId = metadata_.bootId;
   status_.startUptimeUs = metadata_.startUptimeUs;
   status_.endUptimeUs = metadata_.endUptimeUs;
+  status_.startWallClockUnixMs = metadata_.startWallClockUnixMs;
+  status_.endWallClockUnixMs = metadata_.endWallClockUnixMs;
+  status_.startWallClockValid =
+      (metadata_.flags & SessionMetadataStartWallTimeValid) != 0U;
+  status_.endWallClockValid =
+      (metadata_.flags & SessionMetadataEndWallTimeValid) != 0U;
   status_.sessionStartLogicalIndex = metadata_.sessionStartLogicalIndex;
   status_.firstRetainedLogicalIndex =
       metadata_.firstRetainedLogicalIndex;

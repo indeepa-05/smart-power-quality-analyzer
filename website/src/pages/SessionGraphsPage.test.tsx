@@ -54,7 +54,7 @@ afterEach(() => {
 })
 
 function rawManifest(manifest: SessionManifest): Record<string, unknown> {
-  return {
+  const result: Record<string, unknown> = {
     schemaVersion: manifest.schemaVersion,
     state: manifest.state,
     deviceId: manifest.deviceId,
@@ -81,6 +81,19 @@ function rawManifest(manifest: SessionManifest): Record<string, unknown> {
     uploadCompletedAt: manifest.uploadCompletedAt,
     manifestCrc32c: manifest.manifestCrc32c,
   }
+  if (manifest.schemaVersion === 2) {
+    result.sessionTimeValid = manifest.sessionTimeValid
+    result.sessionStartEpochMs = (manifest.sessionStartEpochMs ?? 0n).toString()
+    result.sessionStartCaptureTimestampUs =
+      manifest.sessionStartCaptureTimestampUs?.toString()
+    result.sessionEndTimeValid = manifest.sessionEndTimeValid
+    result.sessionBootId = manifest.sessionBootId
+    result.timeSource = manifest.timeSource
+    if (manifest.sessionEndEpochMs !== null) {
+      result.sessionEndEpochMs = manifest.sessionEndEpochMs.toString()
+    }
+  }
+  return result
 }
 
 function createChunk(
@@ -155,6 +168,13 @@ function createMultiChunkFixture(): {
     lastStm32Sequence: 908,
     sourceMetadataGeneration: 11n,
     manifestCrc32c: '00000000',
+    sessionTimeValid: false,
+    sessionStartEpochMs: null,
+    sessionStartCaptureTimestampUs: null,
+    sessionEndTimeValid: false,
+    sessionEndEpochMs: null,
+    sessionBootId: null,
+    timeSource: null,
   }
   manifest.manifestCrc32c = calculateManifestCrc32c(manifest)
   return {
@@ -215,6 +235,10 @@ describe('historical session graph page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Load Graph Data' }))
     await screen.findByRole('heading', { name: 'Metric trend' })
     await waitForSelectedLogicalIndex(rendered.container, '100')
+    expect(screen.getByText(
+      'Actual capture time is unavailable for this session.',
+    )).toBeTruthy()
+    expect(screen.getByText('X-axis: Elapsed time (s)')).toBeTruthy()
 
     expect(screen.getByRole('heading', { name: 'Voltage Harmonics H1-H25' })).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'Current Harmonics H1-H25' })).toBeTruthy()

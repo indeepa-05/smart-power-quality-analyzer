@@ -106,7 +106,8 @@ enum class SessionStorageError : uint8_t {
   ReaderNotOpen,
   ReaderStale,
   ReaderEnd,
-  InvalidSynchronizationTransition
+  InvalidSynchronizationTransition,
+  InvalidTimeAnchor
 };
 
 struct SessionStorageStartInfo {
@@ -146,6 +147,10 @@ struct SessionStorageStatus {
   uint32_t bootId;
   uint64_t startUptimeUs;
   uint64_t endUptimeUs;
+  uint64_t startWallClockUnixMs;
+  uint64_t endWallClockUnixMs;
+  bool startWallClockValid;
+  bool endWallClockValid;
   uint64_t sessionStartLogicalIndex;
   uint64_t firstRetainedLogicalIndex;
   uint64_t lastRetainedLogicalIndex;
@@ -193,8 +198,13 @@ struct RetainedSessionInfo {
   uint64_t sessionId;
   SessionSynchronizationState synchronizationState;
   uint32_t selectedIntervalSeconds;
+  uint32_t bootId;
   uint64_t startUptimeUs;
   uint64_t endUptimeUs;
+  uint64_t startWallClockUnixMs;
+  uint64_t endWallClockUnixMs;
+  bool startWallClockValid;
+  bool endWallClockValid;
   uint64_t firstRetainedLogicalIndex;
   uint64_t lastRetainedLogicalIndex;
   uint64_t totalStoredRecords;

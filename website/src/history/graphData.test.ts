@@ -6,11 +6,16 @@ import {
   createHarmonicChartData,
   createTrendChartData,
   findTrendPositionByLogicalIndex,
+  formatCaptureLocalDateTime,
+  formatCaptureUtcIso,
+  formatTrendAxisTick,
   GRAPH_PAGE_SECTIONS,
   loadGraphTrendData,
   loadSelectedPacketHarmonics,
   metricDefinition,
+  resolveHistoricalTimestamps,
   TREND_METRICS,
+  trendCrossesLocalDateBoundary,
 } from './graphData'
 import { HistoryPipelineCancelledError } from './chunkPipeline'
 import {
@@ -97,11 +102,121 @@ describe('historical graph data', () => {
     expect(summaries[0].vRms).toBeCloseTo(230.5)
     expect(summaries[2].activePower).toBeCloseTo(937.75)
     expect(progress.at(-1)).toBe(3)
+    expect(summaries[0].packetEpochMs).toBeNull()
+    expect(summaries.map((summary) => summary.elapsedSeconds)).toEqual([
+      0,
+      0.1,
+      0.2,
+    ])
     expect(createTrendChartData(summaries, 'vRms')).toEqual([
       expect.objectContaining({ logicalIndex: '100', metricValue: summaries[0].vRms }),
       expect.objectContaining({ logicalIndex: '101', metricValue: summaries[1].vRms }),
       expect.objectContaining({ logicalIndex: '102', metricValue: summaries[2].vRms }),
     ])
+  })
+
+  it('maps valid anchors to actual packet time with bigint-safe irregular intervals', async () => {
+    const manifest = await mockManifest()
+    const summaries = await loadGraphTrendData({
+      repository: new MockHistoryRepository(),
+      manifest,
+      signal: new AbortController().signal,
+      yieldControl: () => Promise.resolve(),
+    })
+    const startEpochMs = 1_720_000_000_000n
+    const anchoredManifest: SessionManifest = {
+      ...manifest,
+      schemaVersion: 2,
+      sessionTimeValid: true,
+      sessionStartEpochMs: startEpochMs,
+      sessionStartCaptureTimestampUs: 5_000_000n,
+      sessionEndTimeValid: false,
+      sessionEndEpochMs: null,
+      sessionBootId: summaries[0].bootId,
+      timeSource: 'ntp',
+      // Upload timestamps deliberately differ and must never affect capture time.
+      uploadStartedAt: 1,
+      uploadCompletedAt: 2,
+    }
+    const irregular = [
+      { ...summaries[0], captureTimestampUs: 5_000_000n },
+      { ...summaries[1], captureTimestampUs: 5_123_999n },
+      { ...summaries[2], captureTimestampUs: 5_901_001n },
+    ]
+    const resolved = resolveHistoricalTimestamps(anchoredManifest, irregular)
+    expect(resolved[0].packetEpochMs).toBe(startEpochMs)
+    expect(resolved[1].packetEpochMs).toBe(startEpochMs + 123n)
+    expect(resolved[2].packetEpochMs).toBe(startEpochMs + 901n)
+    expect(resolved[0].packetEpochMs).not.toBe(BigInt(anchoredManifest.uploadStartedAt))
+  })
+
+  it('rejects non-monotonic, pre-anchor, and wrong-boot capture records', async () => {
+    const manifest = await mockManifest()
+    const summaries = await loadGraphTrendData({
+      repository: new MockHistoryRepository(),
+      manifest,
+      signal: new AbortController().signal,
+      yieldControl: () => Promise.resolve(),
+    })
+    const anchored: SessionManifest = {
+      ...manifest,
+      schemaVersion: 2,
+      sessionTimeValid: true,
+      sessionStartEpochMs: 1_720_000_000_000n,
+      sessionStartCaptureTimestampUs: 5_000_000n,
+      sessionEndTimeValid: false,
+      sessionEndEpochMs: null,
+      sessionBootId: summaries[0].bootId,
+      timeSource: 'ntp',
+    }
+    expect(() => resolveHistoricalTimestamps(anchored, [
+      summaries[0],
+      { ...summaries[1], captureTimestampUs: 4_999_999n },
+    ])).toThrow(/not monotonic/i)
+    expect(() => resolveHistoricalTimestamps(
+      { ...anchored, sessionStartCaptureTimestampUs: 5_000_001n },
+      [summaries[0]],
+    )).toThrow(/before the session anchor/i)
+    expect(() => resolveHistoricalTimestamps(anchored, [
+      { ...summaries[0], bootId: summaries[0].bootId + 1 },
+    ])).toThrow(/boot ID/i)
+  })
+
+  it('formats local/UTC capture time and includes the date across local midnight', async () => {
+    const manifest = await mockManifest()
+    const summaries = await loadGraphTrendData({
+      repository: new MockHistoryRepository(),
+      manifest,
+      signal: new AbortController().signal,
+      yieldControl: () => Promise.resolve(),
+    })
+    const localStartMs = BigInt(new Date(2026, 0, 1, 23, 59, 59, 900).getTime())
+    const anchored: SessionManifest = {
+      ...manifest,
+      schemaVersion: 2,
+      sessionTimeValid: true,
+      sessionStartEpochMs: localStartMs,
+      sessionStartCaptureTimestampUs: 5_000_000n,
+      sessionEndTimeValid: false,
+      sessionEndEpochMs: null,
+      sessionBootId: summaries[0].bootId,
+      timeSource: 'ntp',
+    }
+    const resolved = resolveHistoricalTimestamps(anchored, [
+      { ...summaries[0], captureTimestampUs: 5_000_000n },
+      { ...summaries[1], captureTimestampUs: 5_200_000n },
+    ])
+    expect(trendCrossesLocalDateBoundary(resolved)).toBe(true)
+    const epochNumber = Number(resolved[0].packetEpochMs)
+    expect(formatCaptureUtcIso(epochNumber)).toBe(new Date(epochNumber).toISOString())
+    expect(formatCaptureLocalDateTime(epochNumber)).toBe(
+      new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'medium',
+      }).format(new Date(epochNumber)),
+    )
+    expect(formatTrendAxisTick(epochNumber, true, true)).toMatch(/\d/)
+    expect(formatTrendAxisTick(1.25, false, false)).toBe('1.3')
   })
 
   it('finds logical indexes and their deterministic chunks', async () => {

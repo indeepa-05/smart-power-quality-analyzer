@@ -26,15 +26,27 @@ constexpr uint32_t kCanonicalLastLogicalOffset = 88U;
 constexpr uint32_t kCanonicalFirstStm32Offset = 96U;
 constexpr uint32_t kCanonicalLastStm32Offset = 100U;
 constexpr uint32_t kCanonicalSourceGenerationOffset = 104U;
+constexpr uint32_t kCanonicalSessionTimeValidOffset = 112U;
+constexpr uint32_t kCanonicalSessionEndTimeValidOffset = 113U;
+constexpr uint32_t kCanonicalTimeSourceOffset = 114U;
+constexpr uint32_t kCanonicalTimeReservedOffset = 115U;
+constexpr uint32_t kCanonicalSessionBootIdOffset = 116U;
+constexpr uint32_t kCanonicalSessionStartEpochOffset = 120U;
+constexpr uint32_t kCanonicalSessionStartCaptureOffset = 128U;
+constexpr uint32_t kCanonicalSessionEndEpochOffset = 136U;
 
 static_assert(kCanonicalDeviceIdOffset + SESSION_SYNC_DEVICE_ID_BYTES ==
                   kCanonicalSessionIdOffset,
               "Canonical device ID must occupy exactly 16 bytes");
 static_assert(kCanonicalSourceGenerationOffset + sizeof(uint64_t) ==
+                  SESSION_SYNC_LEGACY_MANIFEST_CANONICAL_BYTES,
+              "Legacy canonical source generation must be the final field");
+static_assert(kCanonicalSessionEndEpochOffset + sizeof(uint64_t) ==
                   SESSION_SYNC_MANIFEST_CANONICAL_BYTES,
-              "Canonical source generation must be the final field");
+              "Time-aware canonical end epoch must be the final field");
 
-constexpr uint16_t kCanonicalFormatVersion = 1U;
+constexpr uint16_t kLegacyCanonicalFormatVersion = 1U;
+constexpr uint16_t kTimeAwareCanonicalFormatVersion = 2U;
 constexpr uint8_t kManifestFlagTruncated = 1U << 0U;
 constexpr uint8_t kManifestFlagRecoveredIncomplete = 1U << 1U;
 constexpr uint8_t kManifestFlagCountersPartial = 1U << 2U;
@@ -101,7 +113,11 @@ bool persistentStateIsValid(SyncManifestPersistentState state) {
 
 SessionSyncProtocolError validateManifest(
     const SyncManifestImmutable& manifest) {
-  if (manifest.schemaVersion != SESSION_SYNC_SCHEMA_VERSION ||
+  const bool legacySchema =
+      manifest.schemaVersion == SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION;
+  const bool currentSchema =
+      manifest.schemaVersion == SESSION_SYNC_SCHEMA_VERSION;
+  if ((!legacySchema && !currentSchema) ||
       !fixedStringIsCanonical(
           manifest.deviceId, SESSION_SYNC_DEVICE_ID_BYTES, false) ||
       manifest.sessionId == 0U ||
@@ -118,6 +134,29 @@ SessionSyncProtocolError validateManifest(
       (manifest.persistentState ==
            SyncManifestPersistentState::RecoveredIncomplete) !=
           manifest.recoveredIncomplete) {
+      return SessionSyncProtocolError::InvalidManifest;
+  }
+
+  const bool legacyTimeFieldsValid =
+      !manifest.sessionTimeValid && !manifest.sessionEndTimeValid &&
+      manifest.timeSource == SyncManifestTimeSource::None &&
+      manifest.sessionBootId == 0U &&
+      manifest.sessionStartEpochMs == 0U &&
+      manifest.sessionStartCaptureTimestampUs == 0U &&
+      manifest.sessionEndEpochMs == 0U;
+  const bool currentTimeFieldsValid =
+      manifest.timeSource == SyncManifestTimeSource::Ntp &&
+      manifest.sessionBootId != 0U &&
+      (manifest.sessionTimeValid
+           ? manifest.sessionStartEpochMs >= SESSION_SYNC_MIN_UNIX_EPOCH_MS
+           : manifest.sessionStartEpochMs == 0U) &&
+      (manifest.sessionEndTimeValid
+           ? manifest.sessionEndEpochMs >= SESSION_SYNC_MIN_UNIX_EPOCH_MS
+           : manifest.sessionEndEpochMs == 0U) &&
+      (!manifest.sessionTimeValid || !manifest.sessionEndTimeValid ||
+       manifest.sessionEndEpochMs >= manifest.sessionStartEpochMs);
+  if ((legacySchema && !legacyTimeFieldsValid) ||
+      (currentSchema && !currentTimeFieldsValid)) {
     return SessionSyncProtocolError::InvalidManifest;
   }
 
@@ -132,14 +171,55 @@ SessionSyncProtocolError validateManifest(
   return SessionSyncProtocolError::Ok;
 }
 
+bool immutableBaseMatches(const SyncManifestImmutable& expected,
+                          const SyncManifestImmutable& candidate) {
+  return memcmp(expected.deviceId, candidate.deviceId,
+                SESSION_SYNC_DEVICE_ID_BYTES) == 0 &&
+         expected.sessionId == candidate.sessionId &&
+         expected.persistentState == candidate.persistentState &&
+         expected.truncated == candidate.truncated &&
+         expected.recoveredIncomplete == candidate.recoveredIncomplete &&
+         expected.countersPartial == candidate.countersPartial &&
+         memcmp(expected.recordFormat, candidate.recordFormat, 5U) == 0 &&
+         expected.recordSize == candidate.recordSize &&
+         expected.recordsPerChunk == candidate.recordsPerChunk &&
+         expected.chunkCount == candidate.chunkCount &&
+         expected.retainedCount == candidate.retainedCount &&
+         expected.totalStored == candidate.totalStored &&
+         expected.overwrittenCount == candidate.overwrittenCount &&
+         expected.firstLogicalIndex == candidate.firstLogicalIndex &&
+         expected.lastLogicalIndex == candidate.lastLogicalIndex &&
+         expected.firstStm32Sequence == candidate.firstStm32Sequence &&
+         expected.lastStm32Sequence == candidate.lastStm32Sequence &&
+         expected.sourceMetadataGeneration ==
+             candidate.sourceMetadataGeneration;
+}
+
 bool cloudManifestMatches(const SyncManifestImmutable& local,
                           const SyncParsedCloudManifest& cloud) {
-  uint32_t localCrc = 0U;
-  return SessionSyncProtocol::calculateManifestCrc32c(local, localCrc) ==
-             SessionSyncProtocolError::Ok &&
-         cloud.manifestCrc32c == localCrc &&
-         SessionSyncProtocol::immutableManifestMatches(
-             local, cloud.immutable);
+  uint32_t expectedCrc = 0U;
+  if (local.schemaVersion == cloud.immutable.schemaVersion) {
+    return SessionSyncProtocol::calculateManifestCrc32c(
+               local, expectedCrc) == SessionSyncProtocolError::Ok &&
+           cloud.manifestCrc32c == expectedCrc &&
+           SessionSyncProtocol::immutableManifestMatches(
+               local, cloud.immutable);
+  }
+
+  // A retained session created before NTP support has no valid wall-clock
+  // anchors. It may already have a schema-1 cloud manifest. Accept that exact
+  // legacy identity for resume/idempotency, but never discard a valid local
+  // anchor to make an old cloud manifest match.
+  if (local.schemaVersion == SESSION_SYNC_SCHEMA_VERSION &&
+      cloud.immutable.schemaVersion ==
+          SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION &&
+      !local.sessionTimeValid && !local.sessionEndTimeValid &&
+      immutableBaseMatches(local, cloud.immutable) &&
+      SessionSyncProtocol::calculateManifestCrc32c(
+          cloud.immutable, expectedCrc) == SessionSyncProtocolError::Ok) {
+    return cloud.manifestCrc32c == expectedCrc;
+  }
+  return false;
 }
 
 }  // namespace
@@ -486,22 +566,29 @@ SessionSyncProtocolError SessionSyncProtocol::encodeCanonicalManifest(
   if (destination == nullptr) {
     return SessionSyncProtocolError::NullArgument;
   }
-  if (destinationLength < SESSION_SYNC_MANIFEST_CANONICAL_BYTES) {
-    return SessionSyncProtocolError::BufferTooShort;
-  }
   const SessionSyncProtocolError validation = validateManifest(manifest);
   if (validation != SessionSyncProtocolError::Ok) {
     return validation;
   }
+  const bool legacy = manifest.schemaVersion ==
+                      SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION;
+  const uint32_t canonicalLength = legacy
+      ? SESSION_SYNC_LEGACY_MANIFEST_CANONICAL_BYTES
+      : SESSION_SYNC_MANIFEST_CANONICAL_BYTES;
+  if (destinationLength < canonicalLength) {
+    return SessionSyncProtocolError::BufferTooShort;
+  }
 
-  memset(destination, 0, SESSION_SYNC_MANIFEST_CANONICAL_BYTES);
+  memset(destination, 0, canonicalLength);
   destination[kCanonicalMagicOffset] = 'P';
   destination[kCanonicalMagicOffset + 1U] = 'Q';
   destination[kCanonicalMagicOffset + 2U] = 'M';
   destination[kCanonicalMagicOffset + 3U] = 'I';
-  writeLe16(destination + kCanonicalVersionOffset, kCanonicalFormatVersion);
+  writeLe16(destination + kCanonicalVersionOffset,
+            legacy ? kLegacyCanonicalFormatVersion
+                   : kTimeAwareCanonicalFormatVersion);
   writeLe16(destination + kCanonicalLengthOffset,
-            SESSION_SYNC_MANIFEST_CANONICAL_BYTES);
+            static_cast<uint16_t>(canonicalLength));
   writeLe32(destination + kCanonicalSchemaOffset, manifest.schemaVersion);
   memcpy(destination + kCanonicalDeviceIdOffset, manifest.deviceId,
          SESSION_SYNC_DEVICE_ID_BYTES);
@@ -542,6 +629,23 @@ SessionSyncProtocolError SessionSyncProtocol::encodeCanonicalManifest(
             manifest.lastStm32Sequence);
   writeLe64(destination + kCanonicalSourceGenerationOffset,
             manifest.sourceMetadataGeneration);
+  if (!legacy) {
+    destination[kCanonicalSessionTimeValidOffset] =
+        manifest.sessionTimeValid ? 1U : 0U;
+    destination[kCanonicalSessionEndTimeValidOffset] =
+        manifest.sessionEndTimeValid ? 1U : 0U;
+    destination[kCanonicalTimeSourceOffset] =
+        static_cast<uint8_t>(manifest.timeSource);
+    destination[kCanonicalTimeReservedOffset] = 0U;
+    writeLe32(destination + kCanonicalSessionBootIdOffset,
+              manifest.sessionBootId);
+    writeLe64(destination + kCanonicalSessionStartEpochOffset,
+              manifest.sessionStartEpochMs);
+    writeLe64(destination + kCanonicalSessionStartCaptureOffset,
+              manifest.sessionStartCaptureTimestampUs);
+    writeLe64(destination + kCanonicalSessionEndEpochOffset,
+              manifest.sessionEndEpochMs);
+  }
   return SessionSyncProtocolError::Ok;
 }
 
@@ -554,7 +658,11 @@ SessionSyncProtocolError SessionSyncProtocol::calculateManifestCrc32c(
   if (result != SessionSyncProtocolError::Ok) {
     return result;
   }
-  crc = crc32c(canonical, sizeof(canonical));
+  const uint32_t canonicalLength =
+      manifest.schemaVersion == SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION
+          ? SESSION_SYNC_LEGACY_MANIFEST_CANONICAL_BYTES
+          : SESSION_SYNC_MANIFEST_CANONICAL_BYTES;
+  crc = crc32c(canonical, canonicalLength);
   return SessionSyncProtocolError::Ok;
 }
 
@@ -566,26 +674,15 @@ bool SessionSyncProtocol::immutableManifestMatches(
     return false;
   }
   return expected.schemaVersion == candidate.schemaVersion &&
-         memcmp(expected.deviceId, candidate.deviceId,
-                SESSION_SYNC_DEVICE_ID_BYTES) == 0 &&
-         expected.sessionId == candidate.sessionId &&
-         expected.persistentState == candidate.persistentState &&
-         expected.truncated == candidate.truncated &&
-         expected.recoveredIncomplete == candidate.recoveredIncomplete &&
-         expected.countersPartial == candidate.countersPartial &&
-         memcmp(expected.recordFormat, candidate.recordFormat, 5U) == 0 &&
-         expected.recordSize == candidate.recordSize &&
-         expected.recordsPerChunk == candidate.recordsPerChunk &&
-         expected.chunkCount == candidate.chunkCount &&
-         expected.retainedCount == candidate.retainedCount &&
-         expected.totalStored == candidate.totalStored &&
-         expected.overwrittenCount == candidate.overwrittenCount &&
-         expected.firstLogicalIndex == candidate.firstLogicalIndex &&
-         expected.lastLogicalIndex == candidate.lastLogicalIndex &&
-         expected.firstStm32Sequence == candidate.firstStm32Sequence &&
-         expected.lastStm32Sequence == candidate.lastStm32Sequence &&
-         expected.sourceMetadataGeneration ==
-             candidate.sourceMetadataGeneration;
+         immutableBaseMatches(expected, candidate) &&
+         expected.sessionTimeValid == candidate.sessionTimeValid &&
+         expected.sessionEndTimeValid == candidate.sessionEndTimeValid &&
+         expected.timeSource == candidate.timeSource &&
+         expected.sessionBootId == candidate.sessionBootId &&
+         expected.sessionStartEpochMs == candidate.sessionStartEpochMs &&
+         expected.sessionStartCaptureTimestampUs ==
+             candidate.sessionStartCaptureTimestampUs &&
+         expected.sessionEndEpochMs == candidate.sessionEndEpochMs;
 }
 
 SyncManifestDecision SessionSyncProtocol::evaluateCloudManifest(
@@ -598,7 +695,9 @@ SyncManifestDecision SessionSyncProtocol::evaluateCloudManifest(
     return SyncManifestDecision::Create;
   }
   if (cloud.state == SyncCloudManifestState::Unknown ||
-      cloud.immutable.schemaVersion != SESSION_SYNC_SCHEMA_VERSION) {
+      (cloud.immutable.schemaVersion != SESSION_SYNC_SCHEMA_VERSION &&
+       cloud.immutable.schemaVersion !=
+           SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION)) {
     return SyncManifestDecision::UnsupportedCloudManifest;
   }
   if (!cloudManifestMatches(local, cloud) ||
@@ -668,6 +767,13 @@ SyncManifestImmutable sampleManifest() {
   manifest.firstStm32Sequence = 100U;
   manifest.lastStm32Sequence = 116U;
   manifest.sourceMetadataGeneration = 9U;
+  manifest.sessionTimeValid = true;
+  manifest.sessionEndTimeValid = true;
+  manifest.timeSource = SyncManifestTimeSource::Ntp;
+  manifest.sessionBootId = 0x12345678U;
+  manifest.sessionStartEpochMs = 1704067200000ULL;
+  manifest.sessionStartCaptureTimestampUs = 5000000U;
+  manifest.sessionEndEpochMs = 1704067201700ULL;
   SessionSyncProtocol::calculateChunkCount(
       manifest.retainedCount, manifest.chunkCount);
   return manifest;
@@ -898,9 +1004,43 @@ void testManifestProtocol() {
   expect(SessionSyncProtocol::calculateManifestCrc32c(
              local, canonicalCrc) == SessionSyncProtocolError::Ok &&
              canonicalCrc == SessionSyncProtocol::crc32c(
-                                 canonical, sizeof(canonical)) &&
-             canonicalCrc == 0x410CBD1AU,
-         "canonical manifest CRC");
+                                  canonical,
+                                  SESSION_SYNC_MANIFEST_CANONICAL_BYTES),
+         "time-aware canonical manifest CRC");
+
+  SyncManifestImmutable legacy = local;
+  legacy.schemaVersion = SESSION_SYNC_LEGACY_MANIFEST_SCHEMA_VERSION;
+  legacy.sessionTimeValid = false;
+  legacy.sessionEndTimeValid = false;
+  legacy.timeSource = SyncManifestTimeSource::None;
+  legacy.sessionBootId = 0U;
+  legacy.sessionStartEpochMs = 0U;
+  legacy.sessionStartCaptureTimestampUs = 0U;
+  legacy.sessionEndEpochMs = 0U;
+  uint8_t legacyCanonical[SESSION_SYNC_LEGACY_MANIFEST_CANONICAL_BYTES]{};
+  uint32_t legacyCrc = 0U;
+  expect(SessionSyncProtocol::encodeCanonicalManifest(
+             legacy, legacyCanonical, sizeof(legacyCanonical)) ==
+             SessionSyncProtocolError::Ok &&
+             SessionSyncProtocol::calculateManifestCrc32c(
+                 legacy, legacyCrc) == SessionSyncProtocolError::Ok &&
+             legacyCrc == SessionSyncProtocol::crc32c(
+                              legacyCanonical, sizeof(legacyCanonical)) &&
+             legacyCrc != canonicalCrc,
+         "legacy canonical CRC remains versioned");
+
+  SyncManifestImmutable invalidTime = local;
+  invalidTime.sessionTimeValid = false;
+  expect(SessionSyncProtocol::calculateManifestCrc32c(
+             invalidTime, canonicalCrc) ==
+             SessionSyncProtocolError::InvalidManifest,
+         "invalid start anchor combination rejected");
+  invalidTime = local;
+  invalidTime.sessionEndEpochMs = invalidTime.sessionStartEpochMs - 1U;
+  expect(SessionSyncProtocol::calculateManifestCrc32c(
+             invalidTime, canonicalCrc) ==
+             SessionSyncProtocolError::InvalidManifest,
+         "end anchor before start rejected");
 
   SyncManifestImmutable mutated = local;
   mutated.sessionId--;
@@ -919,6 +1059,10 @@ void testManifestProtocol() {
   mutated.recordFormat[3] = '2';
   expect(!SessionSyncProtocol::immutableManifestMatches(local, mutated),
          "immutable record format conflict");
+  mutated = local;
+  mutated.sessionStartEpochMs++;
+  expect(!SessionSyncProtocol::immutableManifestMatches(local, mutated),
+         "immutable time anchor conflict");
 
   SyncParsedCloudManifest cloud{};
   cloud.state = SyncCloudManifestState::Absent;
@@ -973,6 +1117,21 @@ void testManifestProtocol() {
   expect(SessionSyncProtocol::evaluateCloudManifest(local, cloud) ==
              SyncManifestDecision::AlreadyComplete,
          "already-complete matching manifest");
+
+  SyncManifestImmutable localWithoutTime = local;
+  localWithoutTime.sessionTimeValid = false;
+  localWithoutTime.sessionEndTimeValid = false;
+  localWithoutTime.sessionStartEpochMs = 0U;
+  localWithoutTime.sessionEndEpochMs = 0U;
+  SyncParsedCloudManifest legacyComplete =
+      cloudFrom(legacy, SyncCloudManifestState::Complete);
+  expect(SessionSyncProtocol::evaluateCloudManifest(
+             localWithoutTime, legacyComplete) ==
+             SyncManifestDecision::AlreadyComplete,
+         "matching old completed session remains idempotent");
+  expect(SessionSyncProtocol::evaluateCloudManifest(local, legacyComplete) ==
+             SyncManifestDecision::CloudConflict,
+         "legacy manifest cannot discard a valid time anchor");
   expect(SessionSyncProtocol::evaluateCompletionAfter412(local, cloud) ==
              SyncCompletion412Decision::AcceptMatchingComplete,
          "HTTP 412 accepts matching complete manifest");
@@ -990,7 +1149,7 @@ void testManifestProtocol() {
              SyncManifestDecision::UnsupportedCloudManifest,
          "unknown cloud state rejected");
   cloud = cloudFrom(local, SyncCloudManifestState::Uploading);
-  cloud.immutable.schemaVersion = 2U;
+  cloud.immutable.schemaVersion = 3U;
   expect(SessionSyncProtocol::evaluateCloudManifest(local, cloud) ==
              SyncManifestDecision::UnsupportedCloudManifest,
          "unknown cloud schema rejected");

@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "WallClockTypes.h"
+
 namespace {
 
 constexpr uint32_t kMetadataMagicOffset = 0U;
@@ -134,6 +136,25 @@ bool physicalIndexValidOrSentinel(uint16_t index) {
          index == SESSION_INVALID_PHYSICAL_INDEX;
 }
 
+bool metadataTimeAnchorsValid(uint32_t flags,
+                              uint64_t startWallClockUnixMs,
+                              uint64_t endWallClockUnixMs) {
+  const bool startValid =
+      (flags & SessionMetadataStartWallTimeValid) != 0U;
+  const bool endValid =
+      (flags & SessionMetadataEndWallTimeValid) != 0U;
+  if ((startValid
+           ? !HistoricalTime::isPlausibleUnixEpochMs(startWallClockUnixMs)
+           : startWallClockUnixMs != 0U) ||
+      (endValid
+           ? !HistoricalTime::isPlausibleUnixEpochMs(endWallClockUnixMs)
+           : endWallClockUnixMs != 0U)) {
+    return false;
+  }
+  return !startValid || !endValid ||
+         endWallClockUnixMs >= startWallClockUnixMs;
+}
+
 bool metadataEqual(const PersistentSessionMetadata& left,
                    const PersistentSessionMetadata& right) {
   return left.generation == right.generation &&
@@ -186,6 +207,11 @@ SessionStorageFormatError SessionStorageFormats::encodeMetadata(
   }
   if ((metadata.flags & ~SESSION_METADATA_KNOWN_FLAGS) != 0U) {
     return SessionStorageFormatError::BadFlags;
+  }
+  if (!metadataTimeAnchorsValid(metadata.flags,
+                                metadata.startWallClockUnixMs,
+                                metadata.endWallClockUnixMs)) {
+    return SessionStorageFormatError::BadTimeAnchor;
   }
   if (!physicalIndexValidOrSentinel(metadata.oldestPhysicalSegment) ||
       !physicalIndexValidOrSentinel(metadata.nextWritePhysicalSegment) ||
@@ -307,9 +333,16 @@ SessionStorageFormatError SessionStorageFormats::validateMetadata(
       !legacySynchronizationStateValid) {
     return SessionStorageFormatError::BadState;
   }
-  if ((readLe32(source + kMetadataFlagsOffset) &
-       ~SESSION_METADATA_KNOWN_FLAGS) != 0U) {
+  const uint32_t metadataFlags =
+      readLe32(source + kMetadataFlagsOffset);
+  if ((metadataFlags & ~SESSION_METADATA_KNOWN_FLAGS) != 0U) {
     return SessionStorageFormatError::BadFlags;
+  }
+  if (!metadataTimeAnchorsValid(
+          metadataFlags,
+          readLe64(source + kMetadataStartWallTimeOffset),
+          readLe64(source + kMetadataEndWallTimeOffset))) {
+    return SessionStorageFormatError::BadTimeAnchor;
   }
   const bool sourceGenerationValid =
       (formatVersion != SESSION_METADATA_LEGACY_FORMAT_VERSION ||
@@ -717,12 +750,16 @@ PersistentSessionMetadata sampleMetadata(uint64_t generation) {
   metadata.synchronizationState =
       SessionSynchronizationState::NotSynced;
   metadata.flags = SessionMetadataHasRetainedRecords |
+                   SessionMetadataStartWallTimeValid |
+                   SessionMetadataEndWallTimeValid |
                    SessionMetadataStorageTruncated |
                    SessionMetadataFinalized;
   metadata.selectedFlushIntervalSeconds = 10U;
   metadata.bootId = 0x12345678U;
   metadata.startUptimeUs = 1000U;
   metadata.endUptimeUs = 2000U;
+  metadata.startWallClockUnixMs = 1704067200000ULL;
+  metadata.endWallClockUnixMs = 1704067201000ULL;
   metadata.sessionStartLogicalIndex = 500U;
   metadata.firstRetainedLogicalIndex = 514U;
   metadata.lastRetainedLogicalIndex = 520U;
@@ -779,6 +816,23 @@ int main() {
          "metadata v2 decode");
   expect(decoded.sourceMetadataGeneration == 1U,
          "metadata v2 source generation");
+  expect(decoded.startWallClockUnixMs == a.startWallClockUnixMs &&
+             decoded.endWallClockUnixMs == a.endWallClockUnixMs &&
+             (decoded.flags & SessionMetadataStartWallTimeValid) != 0U &&
+             (decoded.flags & SessionMetadataEndWallTimeValid) != 0U,
+         "metadata wall-clock anchors round trip");
+  PersistentSessionMetadata invalidAnchor = a;
+  invalidAnchor.startWallClockUnixMs = 0U;
+  expect(SessionStorageFormats::encodeMetadata(
+             legacyMetadata, sizeof(legacyMetadata), invalidAnchor) ==
+             SessionStorageFormatError::BadTimeAnchor,
+         "invalid valid-start anchor rejected");
+  invalidAnchor = a;
+  invalidAnchor.endWallClockUnixMs = a.startWallClockUnixMs - 1U;
+  expect(SessionStorageFormats::encodeMetadata(
+             legacyMetadata, sizeof(legacyMetadata), invalidAnchor) ==
+             SessionStorageFormatError::BadTimeAnchor,
+         "end anchor before start rejected");
 
   expect(SessionStorageFormats::encodeMetadata(
              legacyMetadata, sizeof(legacyMetadata), a) ==
@@ -792,6 +846,27 @@ int main() {
              legacyDecoded.generation == a.generation &&
              legacyDecoded.sourceMetadataGeneration == 0U,
          "legacy metadata v1 decode");
+
+  PersistentSessionMetadata recovered = b;
+  recovered.state = PersistentSessionState::RecoveredIncomplete;
+  recovered.flags &= ~(SessionMetadataFinalized |
+                       SessionMetadataEndWallTimeValid);
+  recovered.flags |= SessionMetadataInterruptedRecovered |
+                     SessionMetadataCounterPartial;
+  recovered.endWallClockUnixMs = 0U;
+  recovered.endUptimeUs = 0U;
+  expect(SessionStorageFormats::encodeMetadata(
+             metadataA, sizeof(metadataA), recovered) ==
+             SessionStorageFormatError::Ok &&
+             SessionStorageFormats::decodeMetadata(
+                 metadataA, sizeof(metadataA), decoded) ==
+             SessionStorageFormatError::Ok &&
+             decoded.startWallClockUnixMs ==
+                 recovered.startWallClockUnixMs &&
+             (decoded.flags & SessionMetadataStartWallTimeValid) != 0U &&
+             (decoded.flags & SessionMetadataEndWallTimeValid) == 0U,
+         "recovery preserves committed start anchor without inventing end");
+  SessionStorageFormats::encodeMetadata(metadataA, sizeof(metadataA), a);
 
   expect(static_cast<uint8_t>(SessionSynchronizationState::NotSynced) == 0U &&
              static_cast<uint8_t>(SessionSynchronizationState::Synced) == 1U &&
