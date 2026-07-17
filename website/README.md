@@ -1,32 +1,33 @@
-# React + TypeScript + Vite
+# Power Quality Console
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+Authenticated React/Vite dashboard for live ESP32 telemetry and validated,
+read-only historical-session graphs and waveform exports from Firebase
+Realtime Database.
 
-Currently, two official plugins are available:
+The historical graph view shows session measurement trends together with the
+selected packet's H1–H25 voltage harmonic spectrum and H1–H25 current harmonic
+spectrum. Raw waveform samples remain available only through the separate Full
+Waveforms CSV export.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Local development
 
-## React Compiler
+1. Copy `.env.example` to `.env.local` and enter the Firebase web-app values.
+2. Run `npm install`.
+3. Run `npm run dev` and open the printed local URL.
+4. Sign in with an authorized Firebase email/password account.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Use `VITE_HISTORY_DATA_MODE=mock` for the small deterministic historical
+fixture. Firebase Authentication remains required; mock mode changes only the
+historical repository and exercises the same manifest, chunk, PQR1, CRC32C,
+graph, and waveform CSV pipelines.
 
-## Expanding the Oxlint configuration
+## Checks
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `oxlint-tsgolint` and editing `.oxlintrc.json`:
+- `npm run typecheck`
+- `npm run lint`
+- `npm test`
+- `npm run build`
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
-```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+The history routes are `/history`, `/history/:sessionKey`, and
+`/history/:sessionKey/graphs`. Production SPA hosting must rewrite those
+browser routes to `index.html`.
