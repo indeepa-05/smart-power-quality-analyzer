@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
 import { FirebaseError } from 'firebase/app'
 import {
   onAuthStateChanged,
@@ -17,6 +26,16 @@ import {
   parseLiveTelemetry,
   type LiveTelemetry,
 } from './types/liveTelemetry'
+import { HistoryStatePanel } from './components/HistoryStatePanel'
+import { AppLink } from './components/AppLink'
+import { createHistoryRepository } from './history/repositoryFactory'
+import { HistoryListPage } from './pages/HistoryListPage'
+import { SessionDetailsPage } from './pages/SessionDetailsPage'
+import { useAppRoute } from './routing'
+
+const SessionGraphsPage = lazy(() => import('./pages/SessionGraphsPage').then(
+  (module) => ({ default: module.SessionGraphsPage }),
+))
 
 const DEVICE_PATH = 'devices/PQ-3PH-001/live'
 const STALE_AFTER_MS = 5_000
@@ -234,6 +253,90 @@ function MetricCard({ metric }: { metric: MetricCardData }) {
   )
 }
 
+function SiteHeader({
+  user,
+  activeRoute,
+}: {
+  user: User
+  activeRoute: 'live' | 'history'
+}) {
+  const [isSigningOut, setIsSigningOut] = useState(false)
+
+  async function handleSignOut() {
+    if (auth === null) return
+    setIsSigningOut(true)
+    try {
+      await signOut(auth)
+    } finally {
+      setIsSigningOut(false)
+    }
+  }
+
+  return (
+    <header className="topbar">
+      <div className="brand-lockup">
+        <span className="brand-mark brand-mark-small" aria-hidden="true">
+          PQ
+        </span>
+        <div>
+          <p className="eyebrow">Smart power quality analyzer</p>
+          <h1>Instrumentation Console</h1>
+        </div>
+      </div>
+      <nav className="primary-navigation" aria-label="Primary navigation">
+        <AppLink
+          href="/"
+          className="navigation-link"
+          ariaCurrent={activeRoute === 'live' ? 'page' : undefined}
+        >
+          Live
+        </AppLink>
+        <AppLink
+          href="/history"
+          className="navigation-link"
+          ariaCurrent={activeRoute === 'history' ? 'page' : undefined}
+        >
+          History
+        </AppLink>
+      </nav>
+      <div className="account-actions">
+        <span className="account-email" title={user.email ?? 'Authenticated user'}>
+          {user.email ?? 'Authenticated user'}
+        </span>
+        <button
+          className="secondary-button"
+          type="button"
+          onClick={handleSignOut}
+          disabled={isSigningOut}
+        >
+          {isSigningOut ? 'Signing out…' : 'Sign out'}
+        </button>
+      </div>
+    </header>
+  )
+}
+
+function AuthenticatedShell({
+  user,
+  activeRoute,
+  children,
+}: {
+  user: User
+  activeRoute: 'live' | 'history'
+  children: ReactNode
+}) {
+  return (
+    <div className="dashboard-shell">
+      <SiteHeader user={user} activeRoute={activeRoute} />
+      {children}
+      <footer className="dashboard-footer">
+        <span>Authenticated power-quality console</span>
+        <span>Historical graphs and exports are validated in this browser</span>
+      </footer>
+    </div>
+  )
+}
+
 function Dashboard({ user }: { user: User }) {
   const [telemetry, setTelemetry] = useState<LiveTelemetry | null>(null)
   const [dataState, setDataState] = useState<DataState>('loading')
@@ -359,6 +462,14 @@ function Dashboard({ user }: { user: User }) {
             <h1>Live Instrument Console</h1>
           </div>
         </div>
+        <nav className="primary-navigation" aria-label="Primary navigation">
+          <AppLink href="/" className="navigation-link" ariaCurrent="page">
+            Live
+          </AppLink>
+          <AppLink href="/history" className="navigation-link">
+            History
+          </AppLink>
+        </nav>
         <div className="account-actions">
           <span className="account-email" title={user.email ?? 'Authenticated user'}>
             {user.email ?? 'Authenticated user'}
@@ -467,10 +578,26 @@ function Dashboard({ user }: { user: User }) {
       </main>
 
       <footer className="dashboard-footer">
-        <span>Live telemetry only</span>
-        <span>Historical sessions and waveforms are not enabled</span>
+        <span>Authenticated power-quality console</span>
+        <span>Historical graphs and exports are validated in this browser</span>
       </footer>
     </div>
+  )
+}
+
+function NotFoundPage() {
+  return (
+    <main className="dashboard-main history-main">
+      <HistoryStatePanel
+        title="Page not found"
+        detail="The requested dashboard route does not exist."
+        action={(
+          <AppLink className="state-link" href="/">
+            Return to live telemetry
+          </AppLink>
+        )}
+      />
+    </main>
   )
 }
 
@@ -478,6 +605,11 @@ function App() {
   const [user, setUser] = useState<User | null>(null)
   const [isAuthLoading, setIsAuthLoading] = useState(true)
   const [sessionError, setSessionError] = useState<string | null>(null)
+  const route = useAppRoute()
+  const historyRepository = useMemo(
+    () => createHistoryRepository(database),
+    [],
+  )
 
   useEffect(() => {
     if (auth === null) {
@@ -517,7 +649,47 @@ function App() {
     )
   }
 
-  return <Dashboard user={user} />
+  if (route.name === 'live') {
+    return <Dashboard user={user} />
+  }
+
+  let content: ReactNode
+  if (route.name === 'history') {
+    content = <HistoryListPage repository={historyRepository} />
+  } else if (route.name === 'history-detail') {
+    content = (
+      <SessionDetailsPage
+        repository={historyRepository}
+        sessionKey={route.sessionKey}
+      />
+    )
+  } else if (route.name === 'history-graphs') {
+    content = (
+      <Suspense
+        fallback={(
+          <main className="dashboard-main history-main">
+            <HistoryStatePanel
+              title="Opening historical graphs"
+              detail="Loading the browser chart workspace. Session chunks remain untouched."
+            />
+          </main>
+        )}
+      >
+        <SessionGraphsPage
+          repository={historyRepository}
+          sessionKey={route.sessionKey}
+        />
+      </Suspense>
+    )
+  } else {
+    content = <NotFoundPage />
+  }
+
+  return (
+    <AuthenticatedShell user={user} activeRoute="history">
+      {content}
+    </AuthenticatedShell>
+  )
 }
 
 export default App
