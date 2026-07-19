@@ -7,6 +7,7 @@
 
 #include "FlashRecordCodec.h"
 #include "SessionStorageFormats.h"
+#include "TestConsoleConfig.h"
 
 #ifndef SESSION_STORAGE_DEBUG
 #define SESSION_STORAGE_DEBUG 0
@@ -76,6 +77,8 @@ enum class SessionStorageError : uint8_t {
   EncryptedPartitionUnsupported,
   NotAvailable,
   NotPrepared,
+  StoragePreparationRequired,
+  StorageCapacityReached,
   RetainedSessionExists,
   NoRetainedSession,
   InvalidPersistentState,
@@ -120,6 +123,9 @@ struct SessionStorageStatus {
   bool found;
   bool available;
   bool prepared;
+  bool preparationInProgress;
+  bool dataAreaPrepared;
+  bool storageCapacityReached;
   bool recoveryBlocked;
   bool metadataAValid;
   bool metadataBValid;
@@ -171,6 +177,10 @@ struct SessionStorageStatus {
   uint32_t maximumRecords;
   uint32_t validSegmentCount;
   uint32_t erasedSegmentCount;
+  uint32_t preparationSectorsCompleted;
+  uint32_t preparationSectorsTotal;
+  uint32_t preparationSegmentsCompleted;
+  uint32_t preparationSegmentsTotal;
   uint64_t bytesWritten;
   uint64_t flashEraseFailureCount;
   uint64_t flashWriteFailureCount;
@@ -184,6 +194,15 @@ struct SessionStorageStatus {
   SessionStorageError lastError;
   FlashRecordCodecError lastCodecError;
   SessionStorageFormatError lastFormatError;
+};
+
+struct SessionStorageIoDiagnostics {
+  uint64_t eraseOperationCount;
+  uint64_t writeOperationCount;
+  uint64_t totalEraseDurationUs;
+  uint64_t totalWriteDurationUs;
+  uint64_t maximumEraseDurationUs;
+  uint64_t maximumWriteDurationUs;
 };
 
 struct RetainedSessionInfo {
@@ -243,6 +262,10 @@ class SessionStorage {
 
   // These transition methods perform synchronous raw-flash operations and
   // must be invoked by the storage worker, never the UART/UI path.
+  // prepareEmptyDataArea() is allowed only while persistent storage is Empty.
+  // It erases all data sectors before packet admission; it never touches the
+  // reserved metadata area or retained-session data.
+  SessionStorageError prepareEmptyDataArea();
   SessionStorageError startNewSession(
       uint32_t selectedIntervalSeconds,
       uint32_t bootId,
@@ -294,11 +317,20 @@ class SessionStorage {
   void closeReader(SessionStorageReader& reader);
 
   SessionStorageStatus getStatus() const;
+  void resetIoDiagnostics();
+  SessionStorageIoDiagnostics getIoDiagnostics() const;
 
  private:
   static constexpr uint32_t kEraseSectorBytes = 0x1000U;
   static constexpr uint32_t kEraseSectorsPerSegment =
       SESSION_STORAGE_SEGMENT_BYTES / kEraseSectorBytes;
+  static constexpr uint32_t kPreparationSectorCount =
+      SESSION_STORAGE_DATA_SEGMENTS * kEraseSectorsPerSegment;
+
+  static_assert(kEraseSectorsPerSegment == 16U,
+                "Each 64 KiB data segment has sixteen erase sectors");
+  static_assert(kPreparationSectorCount == 3056U,
+                "The pqlog data area has 3056 erase sectors");
 
   static uint32_t segmentOffset(uint16_t dataSegmentIndex);
   static uint32_t recordOffset(uint16_t dataSegmentIndex,
@@ -309,6 +341,10 @@ class SessionStorage {
   bool recordRangeValid(uint16_t dataSegmentIndex,
                         uint16_t slotInSegment,
                         uint32_t offset) const;
+  esp_err_t erasePartitionRange(uint32_t offset, uint32_t length);
+  esp_err_t writePartitionRange(uint32_t offset,
+                                const void* source,
+                                uint32_t length);
 
   SessionStorageError loadMetadataCopies(
       MetadataSelectionResult& selection);
@@ -353,6 +389,7 @@ class SessionStorage {
   const esp_partition_t* partition_ = nullptr;
   bool begun_ = false;
   bool currentSegmentOpen_ = false;
+  bool dataAreaPrepared_ = false;
   bool readerOpen_ = false;
   uint64_t activeReaderToken_ = 0U;
   uint64_t activeReaderGeneration_ = 0U;
@@ -375,5 +412,6 @@ class SessionStorage {
   SemaphoreHandle_t operationMutex_ = nullptr;
   PersistentSessionMetadata metadata_{};
   SessionStorageStatus status_{};
+  SessionStorageIoDiagnostics ioDiagnostics_{};
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
 };

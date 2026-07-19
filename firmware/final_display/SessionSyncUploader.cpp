@@ -127,8 +127,10 @@ const char* persistentStateName(SyncManifestPersistentState state) {
 
 bool loggerStateBusy(SessionLoggerState state) {
   return state == SessionLoggerState::Starting ||
+         state == SessionLoggerState::PreparingStorage ||
          state == SessionLoggerState::Active ||
          state == SessionLoggerState::Stopping ||
+         state == SessionLoggerState::Finalizing ||
          state == SessionLoggerState::Clearing ||
          state == SessionLoggerState::Rescanning;
 }

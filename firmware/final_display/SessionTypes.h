@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "TestConsoleConfig.h"
+
 #ifndef SESSION_LOGGER_DEBUG
 #define SESSION_LOGGER_DEBUG 0
 #endif
@@ -16,8 +18,10 @@ enum class SessionLoggerState : uint8_t {
   Disabled = 0,
   Idle,
   Starting,
+  PreparingStorage,
   Active,
   Stopping,
+  Finalizing,
   Finalized,
   RecoveredIncomplete,
   Clearing,
@@ -37,6 +41,8 @@ enum class SessionLoggerError : uint8_t {
   FifoFull,
   FifoBusy,
   StorageNotAvailable,
+  StoragePreparationFailed,
+  StorageCapacityReached,
   StorageStartFailed,
   WorkerBufferAllocationFailed,
   WorkerTaskCreationFailed,
@@ -61,6 +67,9 @@ struct SessionLoggerStatus {
   bool hasRecords;
   bool stopDrainComplete;
   bool startPending;
+  bool preparationInProgress;
+  bool dataAreaPrepared;
+  bool storageCapacityReached;
   bool recoveryPerformed;
   bool recoveredInterrupted;
   bool countersPartial;
@@ -98,6 +107,10 @@ struct SessionLoggerStatus {
   uint64_t selectedMetadataGeneration;
   uint64_t bytesWritten;
   uint32_t maximumRecords;
+  uint32_t preparationSectorsCompleted;
+  uint32_t preparationSectorsTotal;
+  uint32_t preparationSegmentsCompleted;
+  uint32_t preparationSegmentsTotal;
   uint32_t firstStm32Sequence;
   uint32_t lastStm32Sequence;
   uint64_t firstLogicalRecordIndex;
@@ -108,6 +121,50 @@ struct SessionLoggerStatus {
   uint32_t producerInFlight;
   SessionLoggerError lastError;
 };
+
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+struct SessionFlushDiagnostics {
+  bool available;
+  bool flushActive;
+  bool lastFlushSuccessful;
+  bool hasLastSequenceBeforeFlush;
+  bool hasFirstSequenceAfterFlush;
+  bool acceptedInvariantSatisfied;
+  bool offeredInvariantSatisfied;
+  uint64_t flushStartTimestampUs;
+  uint64_t flushEndTimestampUs;
+  uint64_t flushDurationUs;
+  uint64_t maximumWriteDurationUs;
+  uint64_t maximumEraseDurationUs;
+  uint32_t recordsRequested;
+  uint32_t recordsSuccessfullyWritten;
+  uint32_t segmentsErased;
+  uint32_t uartBytesAvailableBefore;
+  uint32_t uartBytesAvailableAfter;
+  uint64_t uartFifoOverflowCount;
+  uint64_t uartRingBufferOverflowCount;
+  uint64_t packetChecksumFailureCount;
+  uint64_t packetResynchronizationCount;
+  uint64_t packetSequenceGapCount;
+  uint64_t sequenceGapsDuringFlush;
+  uint64_t checksumValidPacketCount;
+  uint64_t checksumValidAtFlushStart;
+  uint64_t checksumValidAtFlushEnd;
+  uint64_t checksumValidDuringFlush;
+  uint64_t loggerSubmissionAttempts;
+  uint64_t loggerAcceptedSubmissions;
+  uint64_t loggerRejectedSubmissions;
+  uint32_t lastSequenceBeforeFlush;
+  uint32_t firstSequenceAfterFlush;
+  uint32_t fifoHighWaterMark;
+  uint64_t loggerDroppedRecordCount;
+  uint64_t validPacketsOffered;
+  uint64_t acceptedRecords;
+  uint64_t successfullyWrittenRecords;
+  uint64_t fifoPendingRecords;
+  uint64_t workerInFlightRecords;
+};
+#endif
 
 struct RamPacketRecordMetadata {
   uint64_t captureTimestampUs;

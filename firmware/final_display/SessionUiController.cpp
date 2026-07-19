@@ -35,6 +35,9 @@ bool SessionUiClearConfirmation::hasExpired(uint32_t nowMs) const {
 namespace SessionUiPolicy {
 
 SessionUiRequestDecision evaluateStart(const SessionUiRequestContext& context) {
+  if (context.startRequestInProgress) {
+    return SessionUiRequestDecision::Idempotent;
+  }
   if (!context.storageAvailable) {
     return SessionUiRequestDecision::StorageUnavailable;
   }
@@ -52,10 +55,14 @@ SessionUiRequestDecision evaluateStart(const SessionUiRequestContext& context) {
 }
 
 SessionUiRequestDecision evaluateStop(const SessionUiRequestContext& context) {
+  if (context.stopRequestInProgress) {
+    return SessionUiRequestDecision::Idempotent;
+  }
   if (context.loggerPhase == SessionUiLoggerPhase::Active) {
     return SessionUiRequestDecision::Allowed;
   }
   if (context.loggerPhase == SessionUiLoggerPhase::Stopping ||
+      context.loggerPhase == SessionUiLoggerPhase::Finalizing ||
       context.loggerPhase == SessionUiLoggerPhase::Retained) {
     return SessionUiRequestDecision::Idempotent;
   }
@@ -64,8 +71,10 @@ SessionUiRequestDecision evaluateStop(const SessionUiRequestContext& context) {
 
 SessionUiRequestDecision evaluateSync(const SessionUiRequestContext& context) {
   if (context.loggerPhase == SessionUiLoggerPhase::Starting ||
+      context.loggerPhase == SessionUiLoggerPhase::PreparingStorage ||
       context.loggerPhase == SessionUiLoggerPhase::Active ||
       context.loggerPhase == SessionUiLoggerPhase::Stopping ||
+      context.loggerPhase == SessionUiLoggerPhase::Finalizing ||
       context.loggerPhase == SessionUiLoggerPhase::BusyOrError) {
     return SessionUiRequestDecision::LoggerBusy;
   }
@@ -109,8 +118,10 @@ SessionUiRequestDecision evaluateClear(const SessionUiRequestContext& context) {
     return SessionUiRequestDecision::SyncInProgress;
   }
   if (context.loggerPhase == SessionUiLoggerPhase::Starting ||
+      context.loggerPhase == SessionUiLoggerPhase::PreparingStorage ||
       context.loggerPhase == SessionUiLoggerPhase::Active ||
       context.loggerPhase == SessionUiLoggerPhase::Stopping ||
+      context.loggerPhase == SessionUiLoggerPhase::Finalizing ||
       context.loggerPhase == SessionUiLoggerPhase::BusyOrError) {
     return SessionUiRequestDecision::LoggerBusy;
   }
@@ -121,6 +132,81 @@ SessionUiRequestDecision evaluateClear(const SessionUiRequestContext& context) {
     return SessionUiRequestDecision::LoggerBusy;
   }
   return SessionUiRequestDecision::Allowed;
+}
+
+SessionUiMessage selectStatusMessage(const SessionUiStatusContext& context) {
+  if (context.backendError) {
+    return SessionUiMessage::StorageError;
+  }
+  if (context.clearConfirmationArmed) {
+    return context.clearConfirmationUnsynced
+               ? SessionUiMessage::ClearUnsyncedConfirmation
+               : SessionUiMessage::ClearConfirmation;
+  }
+  if (context.clearInProgress) {
+    return SessionUiMessage::Clearing;
+  }
+  if (context.clearCompleted) {
+    return context.clearSucceeded ? SessionUiMessage::StorageCleared
+                                  : SessionUiMessage::ClearFailed;
+  }
+  if (context.syncError) {
+    return SessionUiMessage::SyncFailed;
+  }
+  if (context.syncInProgress) {
+    if (!context.wifiConnected) {
+      return SessionUiMessage::WaitingForWifi;
+    }
+    return context.syncVerifying ? SessionUiMessage::Verifying
+                                 : SessionUiMessage::Uploading;
+  }
+  const bool loggerStableForSyncMessage =
+      context.loggerPhase == SessionUiLoggerPhase::Idle ||
+      context.loggerPhase == SessionUiLoggerPhase::Retained;
+  if (loggerStableForSyncMessage && context.syncWifiRejected) {
+    return SessionUiMessage::WaitingForWifi;
+  }
+  if (loggerStableForSyncMessage && context.syncRejected) {
+    return SessionUiMessage::SyncFailed;
+  }
+  if (context.startBackendRejected &&
+      context.loggerPhase == SessionUiLoggerPhase::Idle) {
+    return SessionUiMessage::StartFailed;
+  }
+  if (context.stopBackendRejected &&
+      context.loggerPhase == SessionUiLoggerPhase::Active) {
+    return SessionUiMessage::StopFailed;
+  }
+
+  switch (context.loggerPhase) {
+    case SessionUiLoggerPhase::Idle:
+      return SessionUiMessage::Standby;
+    case SessionUiLoggerPhase::Starting:
+      return SessionUiMessage::Starting;
+    case SessionUiLoggerPhase::PreparingStorage:
+      return SessionUiMessage::PreparingStorage;
+    case SessionUiLoggerPhase::Active:
+      return SessionUiMessage::Logging;
+    case SessionUiLoggerPhase::Stopping:
+      return context.fifoPending ? SessionUiMessage::Draining
+                                 : SessionUiMessage::Stopping;
+    case SessionUiLoggerPhase::Finalizing:
+      return SessionUiMessage::Finalizing;
+    case SessionUiLoggerPhase::Retained:
+      if (context.storageCapacityReached) {
+        return SessionUiMessage::StorageFull;
+      }
+      if (context.synchronized) {
+        return SessionUiMessage::Synced;
+      }
+      return context.recoveredSession ? SessionUiMessage::Recovered
+                                      : SessionUiMessage::Finalized;
+    case SessionUiLoggerPhase::Clearing:
+      return SessionUiMessage::Clearing;
+    case SessionUiLoggerPhase::BusyOrError:
+    default:
+      return SessionUiMessage::StorageError;
+  }
 }
 
 SessionUiStorageUsage calculateStorageUsage(
@@ -178,6 +264,8 @@ void SessionUiController::begin(SessionLogger& logger,
   clearConfirmationSource_ = ClearConfirmationSource::None;
   clearConfirmationUnsynced_ = false;
   clearRequestIssued_ = false;
+  startRequestIssued_ = false;
+  stopRequestIssued_ = false;
   clearCompleted_ = false;
   clearSucceeded_ = false;
   storageUsageSessionId_ = 0U;
@@ -200,9 +288,14 @@ SessionUiRequestDecision SessionUiController::requestStart(
   const SessionSyncStatus sync = firebase_->getSessionSyncStatus();
   SessionUiRequestDecision decision = SessionUiPolicy::evaluateStart(
       buildRequestContext(logger, storage, retained, sync));
-  if (decision == SessionUiRequestDecision::Allowed &&
-      !logger_->startSession(flushIntervalSeconds)) {
-    decision = SessionUiRequestDecision::BackendRejected;
+  if (decision == SessionUiRequestDecision::Allowed) {
+    // Latch before entering the backend. Even if another UI activation uses
+    // the same stale frame, it cannot enqueue a second Start request.
+    startRequestIssued_ = true;
+    if (!logger_->startSession(flushIntervalSeconds)) {
+      startRequestIssued_ = false;
+      decision = SessionUiRequestDecision::BackendRejected;
+    }
   }
   remember(LastCommand::Start, decision);
   return decision;
@@ -223,9 +316,14 @@ SessionUiRequestDecision SessionUiController::requestStop() {
   const SessionSyncStatus sync = firebase_->getSessionSyncStatus();
   SessionUiRequestDecision decision = SessionUiPolicy::evaluateStop(
       buildRequestContext(logger, storage, retained, sync));
-  if (decision == SessionUiRequestDecision::Allowed &&
-      !logger_->stopSession()) {
-    decision = SessionUiRequestDecision::BackendRejected;
+  if (decision == SessionUiRequestDecision::Allowed) {
+    // Latch before entering the backend so repeated level-triggered Select
+    // input cannot submit a second Stop request from a stale UI snapshot.
+    stopRequestIssued_ = true;
+    if (!logger_->stopSession()) {
+      stopRequestIssued_ = false;
+      decision = SessionUiRequestDecision::BackendRejected;
+    }
   }
   remember(LastCommand::Stop, decision);
   return decision;
@@ -244,6 +342,7 @@ SessionUiRequestDecision SessionUiController::requestSync() {
   const SessionStorageStatus storage = storage_->getStatus();
   const RetainedSessionInfo retained = storage_->getRetainedSessionInfo();
   const SessionSyncStatus sync = firebase_->getSessionSyncStatus();
+
   SessionUiRequestDecision decision = SessionUiPolicy::evaluateSync(
       buildRequestContext(logger, storage, retained, sync));
   if (decision == SessionUiRequestDecision::Allowed &&
@@ -317,6 +416,7 @@ SessionUiClearAction SessionUiController::armClearInternal(
   const SessionStorageStatus storage = storage_->getStatus();
   const RetainedSessionInfo retained = storage_->getRetainedSessionInfo();
   const SessionSyncStatus sync = firebase_->getSessionSyncStatus();
+
   const SessionUiRequestDecision decision = SessionUiPolicy::evaluateClear(
       buildRequestContext(logger, storage, retained, sync));
   remember(LastCommand::Clear, decision);
@@ -417,6 +517,13 @@ void SessionUiController::service(uint32_t nowMs, bool logScreenVisible) {
   const RetainedSessionInfo retained = storage_->getRetainedSessionInfo();
   const SessionSyncStatus sync = firebase_->getSessionSyncStatus();
 
+  if (startRequestIssued_ && logger.state != SessionLoggerState::Idle) {
+    startRequestIssued_ = false;
+  }
+  if (stopRequestIssued_ && logger.state != SessionLoggerState::Active) {
+    stopRequestIssued_ = false;
+  }
+
   if (clearConfirmation_.isArmed() &&
       (clearConfirmation_.hasExpired(nowMs) ||
        (clearConfirmationSource_ == ClearConfirmationSource::ProductionUi &&
@@ -483,10 +590,32 @@ SessionUiSnapshot SessionUiController::getSnapshot() const {
                              logger.state == SessionLoggerState::Clearing;
   snapshot.clearCompleted = clearCompleted_;
   snapshot.clearSucceeded = clearSucceeded_;
+  snapshot.storageCapacityReached = logger.storageCapacityReached;
   snapshot.loggerState = logger.state;
   snapshot.persistentState = storage.persistentSessionState;
   snapshot.syncState = sync.state;
   snapshot.localSynchronizationState = retained.synchronizationState;
+  const SessionUiRequestContext requestContext = buildRequestContext(
+      logger, storage, retained, sync);
+  const SessionUiRequestDecision startDecision =
+      SessionUiPolicy::evaluateStart(requestContext);
+  const SessionUiRequestDecision stopDecision =
+      SessionUiPolicy::evaluateStop(requestContext);
+  const SessionUiRequestDecision syncDecision =
+      SessionUiPolicy::evaluateSync(requestContext);
+  snapshot.startAvailable =
+      startDecision == SessionUiRequestDecision::Allowed;
+  snapshot.stopAvailable =
+      stopDecision == SessionUiRequestDecision::Allowed ||
+      ((requestContext.loggerPhase == SessionUiLoggerPhase::Stopping ||
+        requestContext.loggerPhase == SessionUiLoggerPhase::Finalizing) &&
+       stopDecision == SessionUiRequestDecision::Idempotent);
+  snapshot.syncAvailable =
+      syncDecision == SessionUiRequestDecision::Allowed ||
+      syncDecision == SessionUiRequestDecision::AlreadySynchronized;
+  snapshot.clearAvailable = clearConfirmation_.isArmed() ||
+      SessionUiPolicy::evaluateClear(requestContext) ==
+          SessionUiRequestDecision::Allowed;
   snapshot.message = deriveMessage(logger, storage, sync);
   snapshot.loggerError = logger.lastError;
   snapshot.syncError = sync.lastError;
@@ -498,8 +627,10 @@ SessionUiSnapshot SessionUiController::getSnapshot() const {
   snapshot.retainedRecords = storage.retainedRecordCount;
   const bool estimatePendingRecords =
       logger.state == SessionLoggerState::Starting ||
+      logger.state == SessionLoggerState::PreparingStorage ||
       logger.state == SessionLoggerState::Active ||
-      logger.state == SessionLoggerState::Stopping;
+      logger.state == SessionLoggerState::Stopping ||
+      logger.state == SessionLoggerState::Finalizing;
   if (!estimatePendingRecords ||
       storageUsageSessionId_ != logger.sessionId) {
     storageUsageSessionId_ = logger.sessionId;
@@ -524,6 +655,15 @@ SessionUiSnapshot SessionUiController::getSnapshot() const {
   snapshot.effectiveUsedRecords = usage.effectiveUsedRecords;
   snapshot.remainingRecords = usage.remainingRecords;
   snapshot.storageFilledPercent = usage.filledPercent;
+  snapshot.preparationSectorsCompleted =
+      logger.preparationSectorsCompleted;
+  snapshot.preparationSectorsTotal = logger.preparationSectorsTotal;
+  snapshot.preparationPercent = logger.preparationSectorsTotal == 0U
+      ? 0U
+      : static_cast<uint32_t>(
+            (static_cast<uint64_t>(logger.preparationSectorsCompleted) *
+             100U) /
+            logger.preparationSectorsTotal);
   snapshot.uploadedRecords = sync.uploadedRecords;
   snapshot.droppedRecords = logger.droppedPacketCount;
   return snapshot;
@@ -548,7 +688,9 @@ SessionUiRequestContext SessionUiController::buildRequestContext(
   context.firebaseEnabled = sync.state != SessionSyncState::Disabled;
   context.syncInProgress = syncOperationActive(sync.state);
   context.clearInProgress = clearRequestIssued_ ||
-                            logger.state == SessionLoggerState::Clearing;
+                             logger.state == SessionLoggerState::Clearing;
+  context.startRequestInProgress = startRequestIssued_;
+  context.stopRequestInProgress = stopRequestIssued_;
   return context;
 }
 
@@ -559,10 +701,14 @@ SessionUiLoggerPhase SessionUiController::mapLoggerPhase(
       return SessionUiLoggerPhase::Idle;
     case SessionLoggerState::Starting:
       return SessionUiLoggerPhase::Starting;
+    case SessionLoggerState::PreparingStorage:
+      return SessionUiLoggerPhase::PreparingStorage;
     case SessionLoggerState::Active:
       return SessionUiLoggerPhase::Active;
     case SessionLoggerState::Stopping:
       return SessionUiLoggerPhase::Stopping;
+    case SessionLoggerState::Finalizing:
+      return SessionUiLoggerPhase::Finalizing;
     case SessionLoggerState::Finalized:
     case SessionLoggerState::RecoveredIncomplete:
       return SessionUiLoggerPhase::Retained;
@@ -617,82 +763,44 @@ SessionUiMessage SessionUiController::deriveMessage(
     const SessionLoggerStatus& logger,
     const SessionStorageStatus& storage,
     const SessionSyncStatus& sync) const {
-  if (clearConfirmation_.isArmed()) {
-    return clearConfirmationUnsynced_
-               ? SessionUiMessage::ClearUnsyncedConfirmation
-               : SessionUiMessage::ClearConfirmation;
-  }
-  if (clearRequestIssued_ || logger.state == SessionLoggerState::Clearing) {
-    return SessionUiMessage::Clearing;
-  }
-  if (clearCompleted_) {
-    return clearSucceeded_ ? SessionUiMessage::StorageCleared
-                           : SessionUiMessage::ClearFailed;
-  }
-  if (syncOperationActive(sync.state)) {
-    if (!sync.wifiConnected) {
-      return SessionUiMessage::WaitingForWifi;
-    }
-    return syncVerificationActive(sync.state)
-               ? SessionUiMessage::Verifying
-               : SessionUiMessage::Uploading;
-  }
-  if (lastDecision_ != SessionUiRequestDecision::Allowed &&
-      lastDecision_ != SessionUiRequestDecision::Idempotent) {
-    if (lastCommand_ == LastCommand::Start) {
-      return SessionUiMessage::StartFailed;
-    }
-    if (lastCommand_ == LastCommand::Stop) {
-      return SessionUiMessage::StopFailed;
-    }
-    if (lastCommand_ == LastCommand::Sync) {
-      return lastDecision_ == SessionUiRequestDecision::WifiUnavailable
-                 ? SessionUiMessage::WaitingForWifi
-                 : SessionUiMessage::SyncFailed;
-    }
-    if (lastCommand_ == LastCommand::Clear) {
-      return SessionUiMessage::ClearFailed;
-    }
-  }
-  if (sync.state == SessionSyncState::Complete ||
-      storage.synchronizationState == SessionSynchronizationState::Synced) {
-    return SessionUiMessage::Synced;
-  }
-  if (sync.state == SessionSyncState::Error ||
-      storage.synchronizationState == SessionSynchronizationState::SyncError) {
-    return SessionUiMessage::SyncFailed;
-  }
-  if (lastCommand_ == LastCommand::Sync &&
-      lastDecision_ == SessionUiRequestDecision::AlreadySynchronized) {
-    return SessionUiMessage::Synced;
-  }
-
-  switch (logger.state) {
-    case SessionLoggerState::Idle:
-      return SessionUiMessage::Standby;
-    case SessionLoggerState::Starting:
-      return SessionUiMessage::Starting;
-    case SessionLoggerState::Active:
-      return SessionUiMessage::Logging;
-    case SessionLoggerState::Stopping:
-      return logger.fifoOccupancy > 0U
-                 ? SessionUiMessage::Draining
-                 : SessionUiMessage::Stopping;
-    case SessionLoggerState::Finalized:
-      return SessionUiMessage::Finalized;
-    case SessionLoggerState::RecoveredIncomplete:
-      return SessionUiMessage::Recovered;
-    case SessionLoggerState::ErrorIncomplete:
-    case SessionLoggerState::Error:
-      if (lastCommand_ == LastCommand::Start) {
-        return SessionUiMessage::StartFailed;
-      }
-      return lastCommand_ == LastCommand::Stop
-             ? SessionUiMessage::StopFailed
-             : SessionUiMessage::StorageError;
-    default:
-      return SessionUiMessage::StorageError;
-  }
+  // Backend truth always outranks a stale button result. The pure selector is
+  // shared with host tests so screen redraws cannot invent state transitions.
+  SessionUiStatusContext context{};
+  context.loggerPhase = mapLoggerPhase(logger.state);
+  context.backendError = !storage.available || storage.recoveryBlocked ||
+      logger.state == SessionLoggerState::ErrorIncomplete ||
+      logger.state == SessionLoggerState::Error;
+  context.recoveredSession =
+      logger.state == SessionLoggerState::RecoveredIncomplete;
+  context.fifoPending = logger.fifoOccupancy > 0U;
+  context.storageCapacityReached = logger.storageCapacityReached;
+  context.synchronized = sync.state == SessionSyncState::Complete ||
+      storage.synchronizationState == SessionSynchronizationState::Synced ||
+      (lastCommand_ == LastCommand::Sync &&
+       lastDecision_ == SessionUiRequestDecision::AlreadySynchronized);
+  context.clearConfirmationArmed = clearConfirmation_.isArmed();
+  context.clearConfirmationUnsynced = clearConfirmationUnsynced_;
+  context.clearInProgress = clearRequestIssued_ ||
+      logger.state == SessionLoggerState::Clearing;
+  context.clearCompleted = clearCompleted_;
+  context.clearSucceeded = clearSucceeded_;
+  context.syncError = sync.state == SessionSyncState::Error ||
+      storage.synchronizationState == SessionSynchronizationState::SyncError;
+  context.syncInProgress = syncOperationActive(sync.state);
+  context.syncVerifying = syncVerificationActive(sync.state);
+  context.wifiConnected = sync.wifiConnected;
+  context.startBackendRejected = lastCommand_ == LastCommand::Start &&
+      lastDecision_ == SessionUiRequestDecision::BackendRejected;
+  context.stopBackendRejected = lastCommand_ == LastCommand::Stop &&
+      lastDecision_ == SessionUiRequestDecision::BackendRejected;
+  context.syncWifiRejected = lastCommand_ == LastCommand::Sync &&
+      lastDecision_ == SessionUiRequestDecision::WifiUnavailable;
+  context.syncRejected = lastCommand_ == LastCommand::Sync &&
+      lastDecision_ != SessionUiRequestDecision::Allowed &&
+      lastDecision_ != SessionUiRequestDecision::Idempotent &&
+      lastDecision_ != SessionUiRequestDecision::AlreadySynchronized &&
+      lastDecision_ != SessionUiRequestDecision::WifiUnavailable;
+  return SessionUiPolicy::selectStatusMessage(context);
 }
 
 void SessionUiController::remember(LastCommand command,
@@ -733,6 +841,16 @@ int main() {
   context.loggerPhase = SessionUiLoggerPhase::Stopping;
   assert(SessionUiPolicy::evaluateStart(context) ==
          SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::PreparingStorage;
+  assert(SessionUiPolicy::evaluateStart(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::Finalizing;
+  assert(SessionUiPolicy::evaluateStart(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context = baseContext();
+  context.startRequestInProgress = true;
+  assert(SessionUiPolicy::evaluateStart(context) ==
+         SessionUiRequestDecision::Idempotent);
 
   context = baseContext();
   context.loggerPhase = SessionUiLoggerPhase::Active;
@@ -744,15 +862,34 @@ int main() {
   context.loggerPhase = SessionUiLoggerPhase::Retained;
   assert(SessionUiPolicy::evaluateStop(context) ==
          SessionUiRequestDecision::Idempotent);
+  context.loggerPhase = SessionUiLoggerPhase::Finalizing;
+  assert(SessionUiPolicy::evaluateStop(context) ==
+         SessionUiRequestDecision::Idempotent);
   context.loggerPhase = SessionUiLoggerPhase::Idle;
   assert(SessionUiPolicy::evaluateStop(context) ==
          SessionUiRequestDecision::NoActiveSession);
+  context.loggerPhase = SessionUiLoggerPhase::PreparingStorage;
+  assert(SessionUiPolicy::evaluateStop(context) ==
+         SessionUiRequestDecision::NoActiveSession);
+  context.loggerPhase = SessionUiLoggerPhase::Starting;
+  assert(SessionUiPolicy::evaluateStop(context) ==
+         SessionUiRequestDecision::NoActiveSession);
+  context = baseContext();
+  context.stopRequestInProgress = true;
+  assert(SessionUiPolicy::evaluateStop(context) ==
+         SessionUiRequestDecision::Idempotent);
 
   context = baseContext();
   context.retainedSessionAvailable = true;
   assert(SessionUiPolicy::evaluateSync(context) ==
          SessionUiRequestDecision::Allowed);
   context.loggerPhase = SessionUiLoggerPhase::Active;
+  assert(SessionUiPolicy::evaluateSync(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::PreparingStorage;
+  assert(SessionUiPolicy::evaluateSync(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::Finalizing;
   assert(SessionUiPolicy::evaluateSync(context) ==
          SessionUiRequestDecision::LoggerBusy);
   context = baseContext();
@@ -787,6 +924,12 @@ int main() {
   assert(SessionUiPolicy::evaluateClear(context) ==
          SessionUiRequestDecision::LoggerBusy);
   context.loggerPhase = SessionUiLoggerPhase::Stopping;
+  assert(SessionUiPolicy::evaluateClear(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::PreparingStorage;
+  assert(SessionUiPolicy::evaluateClear(context) ==
+         SessionUiRequestDecision::LoggerBusy);
+  context.loggerPhase = SessionUiLoggerPhase::Finalizing;
   assert(SessionUiPolicy::evaluateClear(context) ==
          SessionUiRequestDecision::LoggerBusy);
   context.loggerPhase = SessionUiLoggerPhase::Retained;
@@ -849,8 +992,8 @@ int main() {
   assert(usage.acceptedRecordsNotYetCommitted == 27U);
   assert(usage.effectiveUsedRecords == 135U);
 
-  // The active-session floor prevents a circular segment reuse from making
-  // visible usage move backward; capacity and remaining values stay bounded.
+  // The active-session floor keeps visible usage monotonic while the bounded
+  // prepared area approaches its explicit capacity stop.
   usage = SessionUiPolicy::calculateStorageUsage(
       2674U, 2660U, 2675U, 2674U, true, 2674U);
   assert(usage.effectiveUsedRecords == 2674U);
@@ -872,6 +1015,79 @@ int main() {
       2674U, 0U, 135U, 100U, false, 0U);
   assert(usage.effectiveUsedRecords == 0U);
   assert(usage.remainingRecords == 2674U);
+
+  // Message priority is backend error, clear, sync, logger transition, then
+  // retained/idle state. Repeated disallowed actions do not replace backend
+  // truth such as Logging or Draining.
+  SessionUiStatusContext status{};
+  status.loggerPhase = SessionUiLoggerPhase::Active;
+  status.wifiConnected = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Logging);
+  status.startBackendRejected = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Logging);
+  status.syncRejected = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Logging);
+  status.loggerPhase = SessionUiLoggerPhase::PreparingStorage;
+  status.stopBackendRejected = false;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::PreparingStorage);
+  status.loggerPhase = SessionUiLoggerPhase::Stopping;
+  status.fifoPending = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Draining);
+  status.fifoPending = false;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Stopping);
+  status.loggerPhase = SessionUiLoggerPhase::Finalizing;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Finalizing);
+  status.clearConfirmationArmed = true;
+  status.clearConfirmationUnsynced = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::ClearUnsyncedConfirmation);
+  status.backendError = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::StorageError);
+  status = {};
+  status.loggerPhase = SessionUiLoggerPhase::Retained;
+  status.storageCapacityReached = true;
+  status.synchronized = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::StorageFull);
+  status.storageCapacityReached = false;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Synced);
+  status.synchronized = false;
+  status.recoveredSession = true;
+  assert(SessionUiPolicy::selectStatusMessage(status) ==
+         SessionUiMessage::Recovered);
+
+  // A stale frame may cause two activations, but the request latch makes the
+  // second decision idempotent before any second backend invocation.
+  context = baseContext();
+  uint32_t modeledStartBackendCalls = 0U;
+  if (SessionUiPolicy::evaluateStart(context) ==
+      SessionUiRequestDecision::Allowed) {
+    ++modeledStartBackendCalls;
+    context.startRequestInProgress = true;
+  }
+  assert(SessionUiPolicy::evaluateStart(context) ==
+         SessionUiRequestDecision::Idempotent);
+  assert(modeledStartBackendCalls == 1U);
+  context = baseContext();
+  context.loggerPhase = SessionUiLoggerPhase::Active;
+  uint32_t modeledStopBackendCalls = 0U;
+  if (SessionUiPolicy::evaluateStop(context) ==
+      SessionUiRequestDecision::Allowed) {
+    ++modeledStopBackendCalls;
+    context.stopRequestInProgress = true;
+  }
+  assert(SessionUiPolicy::evaluateStop(context) ==
+         SessionUiRequestDecision::Idempotent);
+  assert(modeledStopBackendCalls == 1U);
 
   puts("Session UI policy host tests passed");
   return 0;

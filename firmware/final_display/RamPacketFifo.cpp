@@ -256,6 +256,7 @@ RamPacketFifo::Status RamPacketFifo::getStatus() const {
   status.capacity = capacity_;
   status.occupancy = occupancy_;
   status.highWaterMark = highWaterMark_;
+  status.consumerInFlight = consumerReservationActive_ ? 1U : 0U;
   portEXIT_CRITICAL(&mux_);
   return status;
 }

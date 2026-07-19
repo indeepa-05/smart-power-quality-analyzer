@@ -12,7 +12,10 @@
 #include "FlashRecordCodec.h"
 #include "WallClockService.h"
 #include "ProvisioningConfig.h"
+#include "AcquisitionDiagnostics.h"
+#include "AcquisitionPolicy.h"
 #include <driver/gpio.h>
+#include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <string.h>
 
@@ -106,6 +109,12 @@ uint32_t lastFooterClockRefreshMs = 0U;
 bool footerClockCacheInitialized = false;
 bool footerClockHasValidTime = false;
 
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+bool uartRxBufferInternal = false;
+uint32_t uartRxBufferConfiguredBytes = 0U;
+uint32_t uartRxInternalHeapDeltaBytes = 0U;
+#endif
+
 // --- UI Globals ---
 TFT_eSPI my_lcd = TFT_eSPI();
 
@@ -178,6 +187,7 @@ void serviceSystemFooterClock();
 void drawStartupConnectionStatus(const char* message, uint16_t color);
 void drawStartupProvisioningInfo();
 void updateLogStorageIndicators(const SessionUiSnapshot& ui, bool force);
+void updateLogStatusIndicator(const SessionUiSnapshot& ui, bool force);
 void handleInteraction(int16_t x, int16_t y);
 bool startLoggingSession();
 bool requestLoggingStop();
@@ -230,6 +240,16 @@ bool isBackPressed() {
     }
     return false;
 }
+
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+void handleStm32UartReceiveError(hardwareSerial_error_t error) {
+    if (error == UART_FIFO_OVF_ERROR) {
+        AcquisitionDiagnostics::noteUartFifoOverflow();
+    } else if (error == UART_BUFFER_FULL_ERROR) {
+        AcquisitionDiagnostics::noteUartRingBufferOverflow();
+    }
+}
+#endif
 
 bool configureGpio15HeldLow() {
     // Load the LOW output latch before enabling the driver to minimize any
@@ -311,11 +331,14 @@ void synchronizeLoggingState() {
     }
     const bool storageEstimatePhase =
         current.loggerState == SessionLoggerState::Starting ||
+        current.loggerState == SessionLoggerState::PreparingStorage ||
         current.loggerState == SessionLoggerState::Active ||
-        current.loggerState == SessionLoggerState::Stopping;
+        current.loggerState == SessionLoggerState::Stopping ||
+        current.loggerState == SessionLoggerState::Finalizing;
     if (currentState == LOG_SCREEN && !screenNeedsUpdate &&
         storageEstimatePhase) {
         updateLogStorageIndicators(current, false);
+        updateLogStatusIndicator(current, false);
     }
 }
 
@@ -323,10 +346,13 @@ const char* sessionUiMessageText(SessionUiMessage message) {
     switch (message) {
         case SessionUiMessage::Standby: return "Standby";
         case SessionUiMessage::Starting: return "Starting";
+        case SessionUiMessage::PreparingStorage: return "Preparing storage...";
         case SessionUiMessage::Logging: return "Logging";
         case SessionUiMessage::Stopping: return "Stopping";
         case SessionUiMessage::Draining: return "Draining";
+        case SessionUiMessage::Finalizing: return "Finalizing";
         case SessionUiMessage::Finalized: return "Finalized";
+        case SessionUiMessage::StorageFull: return "Storage full";
         case SessionUiMessage::Recovered: return "Recovered";
         case SessionUiMessage::StartFailed: return "Start failed";
         case SessionUiMessage::StopFailed: return "Stop failed";
@@ -353,8 +379,10 @@ uint16_t sessionUiMessageColor(SessionUiMessage message) {
         case SessionUiMessage::StorageCleared:
             return TFT_GREEN;
         case SessionUiMessage::Starting:
+        case SessionUiMessage::PreparingStorage:
         case SessionUiMessage::Stopping:
         case SessionUiMessage::Draining:
+        case SessionUiMessage::Finalizing:
         case SessionUiMessage::Recovered:
         case SessionUiMessage::WaitingForWifi:
         case SessionUiMessage::Verifying:
@@ -369,6 +397,7 @@ uint16_t sessionUiMessageColor(SessionUiMessage message) {
         case SessionUiMessage::SyncFailed:
         case SessionUiMessage::ClearFailed:
         case SessionUiMessage::StorageError:
+        case SessionUiMessage::StorageFull:
             return TFT_RED;
         case SessionUiMessage::Standby:
         default:
@@ -382,8 +411,10 @@ const char* sessionLoggerStateText(SessionLoggerState state) {
         case SessionLoggerState::Disabled: return "Disabled";
         case SessionLoggerState::Idle: return "Idle";
         case SessionLoggerState::Starting: return "Starting";
+        case SessionLoggerState::PreparingStorage: return "PreparingStorage";
         case SessionLoggerState::Active: return "Active";
         case SessionLoggerState::Stopping: return "Stopping";
+        case SessionLoggerState::Finalizing: return "Finalizing";
         case SessionLoggerState::Finalized: return "Finalized";
         case SessionLoggerState::RecoveredIncomplete: return "RecoveredIncomplete";
         case SessionLoggerState::Clearing: return "Clearing";
@@ -462,6 +493,10 @@ void printSessionStorageTestStatus() {
     const SessionStorageStatus storage = sessionStorage.getStatus();
     const WallClockServiceStatus wallClock = wallClockService.getStatus();
     const SessionUiSnapshot ui = sessionUiController.getSnapshot();
+    const SessionFlushDiagnostics flush =
+        sessionLogger.getFlushDiagnostics();
+    const AcquisitionDiagnosticsSnapshot acquisition =
+        AcquisitionDiagnostics::getSnapshot();
 
     Serial.println("Stage 3 status:");
     Serial.print("  runtime state: ");
@@ -481,6 +516,14 @@ void printSessionStorageTestStatus() {
                   storage.prepared ? "yes" : "no",
                   storage.recoveryBlocked ? "yes" : "no",
                   storage.readerOpen ? "yes" : "no");
+    Serial.printf(
+        "  preparation sectors/segments, ready/capacity stop: %u/%u, %u/%u, %s/%s\n",
+        static_cast<unsigned>(storage.preparationSectorsCompleted),
+        static_cast<unsigned>(storage.preparationSectorsTotal),
+        static_cast<unsigned>(storage.preparationSegmentsCompleted),
+        static_cast<unsigned>(storage.preparationSegmentsTotal),
+        storage.dataAreaPrepared ? "yes" : "no",
+        logger.storageCapacityReached ? "yes" : "no");
     Serial.printf("  session/interval: %llu/%u s\n",
                   static_cast<unsigned long long>(logger.sessionId),
                   static_cast<unsigned>(logger.selectedIntervalSeconds));
@@ -562,6 +605,146 @@ void printSessionStorageTestStatus() {
                   static_cast<unsigned>(storage.lastCodecError),
                   static_cast<unsigned>(storage.lastFormatError),
                   static_cast<long>(storage.lastEspError));
+    Serial.printf(
+        "  UART RX requested/internal heap delta/internal: %u/%u/%s bytes\n",
+        static_cast<unsigned>(uartRxBufferConfiguredBytes),
+        static_cast<unsigned>(uartRxInternalHeapDeltaBytes),
+        uartRxBufferInternal ? "yes" : "no");
+    Serial.printf(
+        "  flush active/success/start/end/duration us: %s/%s/%llu/%llu/%llu\n",
+        flush.flushActive ? "yes" : "no",
+        flush.lastFlushSuccessful ? "yes" : "no",
+        static_cast<unsigned long long>(flush.flushStartTimestampUs),
+        static_cast<unsigned long long>(flush.flushEndTimestampUs),
+        static_cast<unsigned long long>(flush.flushDurationUs));
+    Serial.printf(
+        "  flush requested/written/segments erased: %u/%u/%u\n",
+        static_cast<unsigned>(flush.recordsRequested),
+        static_cast<unsigned>(flush.recordsSuccessfullyWritten),
+        static_cast<unsigned>(flush.segmentsErased));
+    Serial.printf(
+        "  maximum write/erase duration us: %llu/%llu\n",
+        static_cast<unsigned long long>(flush.maximumWriteDurationUs),
+        static_cast<unsigned long long>(flush.maximumEraseDurationUs));
+    Serial.printf("  UART bytes available before/after flush: %u/%u\n",
+                  static_cast<unsigned>(flush.uartBytesAvailableBefore),
+                  static_cast<unsigned>(flush.uartBytesAvailableAfter));
+    Serial.printf(
+        "  UART FIFO/ring overflow, checksum/resync/sequence gaps: %llu/%llu/%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(flush.uartFifoOverflowCount),
+        static_cast<unsigned long long>(flush.uartRingBufferOverflowCount),
+        static_cast<unsigned long long>(flush.packetChecksumFailureCount),
+        static_cast<unsigned long long>(flush.packetResynchronizationCount),
+        static_cast<unsigned long long>(flush.packetSequenceGapCount));
+    Serial.printf(
+        "  acquisition valid/submitted/accepted/rejected/live: %llu/%llu/%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.checksumValidUartPackets),
+        static_cast<unsigned long long>(
+            acquisition.loggerSubmissionAttempts),
+        static_cast<unsigned long long>(
+            acquisition.loggerAcceptedPackets),
+        static_cast<unsigned long long>(
+            acquisition.loggerRejectedPackets),
+        static_cast<unsigned long long>(
+            acquisition.liveTelemetrySubmissions));
+    Serial.printf(
+        "  session acquisition valid/submitted/accepted/rejected: %llu/%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.sessionChecksumValidPackets),
+        static_cast<unsigned long long>(
+            acquisition.sessionSubmissionAttempts),
+        static_cast<unsigned long long>(
+            acquisition.sessionAcceptedPackets),
+        static_cast<unsigned long long>(
+            acquisition.sessionRejectedPackets));
+    Serial.printf(
+        "  acquisition invariants valid=submitted/submitted=accepted+rejected: %s/%s\n",
+        acquisition.checksumValidUartPackets ==
+                acquisition.loggerSubmissionAttempts
+            ? "ok"
+            : "MISMATCH",
+        acquisition.loggerSubmissionAttempts ==
+                acquisition.loggerAcceptedPackets +
+                    acquisition.loggerRejectedPackets
+            ? "ok"
+            : "MISMATCH");
+    Serial.printf(
+        "  erase ops preparing/active/stopping/finalizing: %llu/%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.eraseWhilePreparingCount),
+        static_cast<unsigned long long>(
+            acquisition.eraseWhileActiveCount),
+        static_cast<unsigned long long>(
+            acquisition.eraseWhileStoppingCount),
+        static_cast<unsigned long long>(
+            acquisition.eraseWhileFinalizingCount));
+    Serial.printf(
+        "  write ops preparing/active/stopping/finalizing: %llu/%llu/%llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.writeWhilePreparingCount),
+        static_cast<unsigned long long>(
+            acquisition.writeWhileActiveCount),
+        static_cast<unsigned long long>(
+            acquisition.writeWhileStoppingCount),
+        static_cast<unsigned long long>(
+            acquisition.writeWhileFinalizingCount));
+    Serial.printf(
+        "  max erase/write us, valid packets during all erase/write: %llu/%llu, %llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.maximumEraseDurationUs),
+        static_cast<unsigned long long>(
+            acquisition.maximumWriteDurationUs),
+        static_cast<unsigned long long>(
+            acquisition.checksumValidDuringEraseOperations),
+        static_cast<unsigned long long>(
+            acquisition.checksumValidDuringWriteOperations));
+    Serial.printf(
+        "  erase/write operations with no acquisition progress: %llu/%llu\n",
+        static_cast<unsigned long long>(
+            acquisition.eraseOperationsWithNoAcquisitionProgress),
+        static_cast<unsigned long long>(
+            acquisition.writeOperationsWithNoAcquisitionProgress));
+    Serial.printf(
+        "  last erase phase/start/end/valid start/end: %u/%llu/%llu/%llu/%llu\n",
+        static_cast<unsigned>(acquisition.lastErasePhase),
+        static_cast<unsigned long long>(acquisition.lastEraseStartUs),
+        static_cast<unsigned long long>(acquisition.lastEraseEndUs),
+        static_cast<unsigned long long>(
+            acquisition.lastEraseStartChecksumValid),
+        static_cast<unsigned long long>(
+            acquisition.lastEraseEndChecksumValid));
+    Serial.printf(
+        "  last write phase/start/end/valid start/end: %u/%llu/%llu/%llu/%llu\n",
+        static_cast<unsigned>(acquisition.lastWritePhase),
+        static_cast<unsigned long long>(acquisition.lastWriteStartUs),
+        static_cast<unsigned long long>(acquisition.lastWriteEndUs),
+        static_cast<unsigned long long>(
+            acquisition.lastWriteStartChecksumValid),
+        static_cast<unsigned long long>(
+            acquisition.lastWriteEndChecksumValid));
+    Serial.printf(
+        "  flush sequence gaps/last before/first after: %llu/%s%u/%s%u\n",
+        static_cast<unsigned long long>(flush.sequenceGapsDuringFlush),
+        flush.hasLastSequenceBeforeFlush ? "" : "n/a ",
+        static_cast<unsigned>(flush.lastSequenceBeforeFlush),
+        flush.hasFirstSequenceAfterFlush ? "" : "n/a ",
+        static_cast<unsigned>(flush.firstSequenceAfterFlush));
+    Serial.printf(
+        "  invariant accepted/stored/FIFO/in-flight: %llu/%llu/%llu/%llu (%s)\n",
+        static_cast<unsigned long long>(flush.acceptedRecords),
+        static_cast<unsigned long long>(flush.successfullyWrittenRecords),
+        static_cast<unsigned long long>(flush.fifoPendingRecords),
+        static_cast<unsigned long long>(flush.workerInFlightRecords),
+        flush.acceptedInvariantSatisfied ? "ok" : "MISMATCH");
+    Serial.printf(
+        "  invariant offered/stored/dropped/FIFO/in-flight: %llu/%llu/%llu/%llu/%llu (%s)\n",
+        static_cast<unsigned long long>(flush.validPacketsOffered),
+        static_cast<unsigned long long>(flush.successfullyWrittenRecords),
+        static_cast<unsigned long long>(flush.loggerDroppedRecordCount),
+        static_cast<unsigned long long>(flush.fifoPendingRecords),
+        static_cast<unsigned long long>(flush.workerInFlightRecords),
+        flush.offeredInvariantSatisfied ? "ok" : "MISMATCH");
 }
 
 void processSessionStorageTestConsole() {
@@ -698,10 +881,12 @@ void reportSessionStorageTestStateChange() {
             static_cast<unsigned>(storage.lastCodecError),
             static_cast<unsigned>(storage.lastFormatError),
             static_cast<long>(storage.lastEspError));
-    } else if (oldState == SessionLoggerState::Starting &&
+    } else if ((oldState == SessionLoggerState::Starting ||
+                oldState == SessionLoggerState::PreparingStorage) &&
         logger.state == SessionLoggerState::Active) {
         Serial.println("Stage 3 session start succeeded");
-    } else if (oldState == SessionLoggerState::Stopping &&
+    } else if ((oldState == SessionLoggerState::Stopping ||
+                oldState == SessionLoggerState::Finalizing) &&
                logger.state == SessionLoggerState::Finalized) {
         Serial.println("Stage 3 Stop drain and finalization completed");
     } else if (oldState == SessionLoggerState::Clearing &&
@@ -728,13 +913,21 @@ void readUART() {
                 for (size_t i = 0; i < sizeof(pkt) - sizeof(pkt.checksum); i++) {
                     sum += ((uint8_t*)&pkt)[i];
                 }
-                
+
                 if (sum == pkt.checksum) {
-                    sessionLogger.submitValidatedPacket(
+                    // This is the earliest independent acquisition truth
+                    // point: a complete packet has passed its wire checksum,
+                    // before logger admission or any flash-dependent state.
+                    AcquisitionDiagnostics::noteChecksumValidUartPacket(
+                        pkt.seq);
+                    const bool loggerAccepted =
+                        sessionLogger.submitValidatedPacket(
                         reinterpret_cast<const uint8_t*>(&pkt),
                         sizeof(pkt),
                         pkt.seq,
                         static_cast<uint64_t>(esp_timer_get_time()));
+                    AcquisitionDiagnostics::noteLoggerSubmissionResult(
+                        loggerAccepted);
 
                     LiveTelemetrySnapshot snapshot = {
                         pkt.seq,
@@ -756,6 +949,7 @@ void readUART() {
                         WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0
                     };
                     firebaseBridge.submit(snapshot);
+                    AcquisitionDiagnostics::noteLiveTelemetrySubmission();
 
                     if (millis() - lastUIUpdate > UI_REFRESH_RATE) {
                         lastUIUpdate = millis();
@@ -777,8 +971,20 @@ void readUART() {
                             else updateFFTGraphRealTime(false);
                         }
                     }
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+                } else {
+                    AcquisitionDiagnostics::notePacketChecksumFailure();
+#endif
                 }
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+            } else {
+                AcquisitionDiagnostics::notePacketSynchronizationLoss();
+#endif
             }
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+        } else {
+            AcquisitionDiagnostics::notePacketSynchronizationLoss();
+#endif
         }
     }
 }
@@ -1334,6 +1540,59 @@ void updateLogStorageIndicators(const SessionUiSnapshot& ui, bool force) {
     lastRefreshMs = nowMs;
 }
 
+void updateLogStatusIndicator(const SessionUiSnapshot& ui, bool force) {
+    static bool initialized = false;
+    static SessionUiMessage lastMessage = SessionUiMessage::Standby;
+    static uint32_t lastCurrentChunk = 0U;
+    static uint32_t lastTotalChunks = 0U;
+    static uint32_t lastPreparationPercent = UINT32_MAX;
+    static uint32_t lastRefreshMs = 0U;
+    constexpr uint32_t kStatusRefreshMs = 250U;
+    const uint32_t nowMs = millis();
+    const bool changed = !initialized ||
+        lastMessage != ui.message ||
+        lastCurrentChunk != ui.currentChunk ||
+        lastTotalChunks != ui.totalChunks ||
+        lastPreparationPercent != ui.preparationPercent;
+    if (!force && (!changed || nowMs - lastRefreshMs < kStatusRefreshMs)) {
+        return;
+    }
+
+    constexpr int kStatusY = 130;
+    my_lcd.fillRect(135, kStatusY, 340, 18, IND_BG);
+    my_lcd.setTextColor(sessionUiMessageColor(ui.message), IND_BG);
+    char statusText[40];
+    if (ui.message == SessionUiMessage::PreparingStorage &&
+        ui.preparationSectorsTotal > 0U) {
+        snprintf(statusText,
+                 sizeof(statusText),
+                 "Preparing storage %u%%",
+                 static_cast<unsigned>(ui.preparationPercent));
+    } else if ((ui.message == SessionUiMessage::Uploading ||
+                ui.message == SessionUiMessage::Verifying) &&
+               ui.totalChunks > 0U) {
+        snprintf(statusText,
+                 sizeof(statusText),
+                 "%s %u/%u",
+                 sessionUiMessageText(ui.message),
+                 static_cast<unsigned>(ui.currentChunk),
+                 static_cast<unsigned>(ui.totalChunks));
+    } else {
+        snprintf(statusText,
+                 sizeof(statusText),
+                 "%s",
+                 sessionUiMessageText(ui.message));
+    }
+    my_lcd.drawString(statusText, 140, kStatusY, 2);
+
+    initialized = true;
+    lastMessage = ui.message;
+    lastCurrentChunk = ui.currentChunk;
+    lastTotalChunks = ui.totalChunks;
+    lastPreparationPercent = ui.preparationPercent;
+    lastRefreshMs = nowMs;
+}
+
 void drawLogScreen() {
     const SessionUiSnapshot ui = sessionUiController.getSnapshot();
     my_lcd.fillScreen(IND_BG);
@@ -1351,24 +1610,7 @@ void drawLogScreen() {
     my_lcd.setTextColor(TFT_LIGHTGREY);
     my_lcd.drawString("Status :", 20, statY, 2);
     
-    my_lcd.setTextColor(sessionUiMessageColor(ui.message));
-    char statusText[40];
-    if ((ui.message == SessionUiMessage::Uploading ||
-         ui.message == SessionUiMessage::Verifying) &&
-        ui.totalChunks > 0U) {
-        snprintf(statusText,
-                 sizeof(statusText),
-                 "%s %u/%u",
-                 sessionUiMessageText(ui.message),
-                 static_cast<unsigned>(ui.currentChunk),
-                 static_cast<unsigned>(ui.totalChunks));
-    } else {
-        snprintf(statusText,
-                 sizeof(statusText),
-                 "%s",
-                 sessionUiMessageText(ui.message));
-    }
-    my_lcd.drawString(statusText, 140, statY, 2);
+    updateLogStatusIndicator(ui, true);
     
     my_lcd.setTextColor(TFT_LIGHTGREY);
     my_lcd.drawString("Unsynced Data :", 20, statY + 20, 2);
@@ -1400,19 +1642,12 @@ void drawLogScreen() {
     my_lcd.drawString(unsyncedText, 140, statY + 20, 2);
 
     int btnY1 = 185;
-    const bool startEnabled =
-        ui.loggerState == SessionLoggerState::Idle &&
-        ui.storageAvailable && !ui.recoveryBlocked &&
-        !ui.retainedSessionAvailable;
-    const bool stopEnabled =
-        ui.loggerState == SessionLoggerState::Active ||
-        ui.loggerState == SessionLoggerState::Stopping;
     my_lcd.fillRoundRect(70,
                          btnY1,
                          150,
                          45,
                          5,
-                         startEnabled ? TFT_GREEN : TFT_DARKGREY);
+                         ui.startAvailable ? TFT_GREEN : TFT_DARKGREY);
     my_lcd.drawRoundRect(70, btnY1, 150, 45, 5, WHITE);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Start Log", 145, btnY1 + 10, 4);
@@ -1422,7 +1657,7 @@ void drawLogScreen() {
                          150,
                          45,
                          5,
-                         stopEnabled ? TFT_ORANGE : TFT_DARKGREY);
+                         ui.stopAvailable ? TFT_ORANGE : TFT_DARKGREY);
     my_lcd.drawRoundRect(260, btnY1, 150, 45, 5, WHITE);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Stop Log", 335, btnY1 + 10, 4);
@@ -1433,12 +1668,22 @@ void drawLogScreen() {
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Back", 80, btnY2 + 15, 4);
 
-    my_lcd.fillRoundRect(170, btnY2, 140, 50, 5, TFT_DARKGREY);
+    my_lcd.fillRoundRect(170,
+                         btnY2,
+                         140,
+                         50,
+                         5,
+                         ui.clearAvailable ? TFT_DARKGREY : IND_BG);
     my_lcd.drawRoundRect(170, btnY2, 140, 50, 5, WHITE);
-    my_lcd.setTextColor(TFT_RED);
+    my_lcd.setTextColor(ui.clearAvailable ? TFT_RED : TFT_DARKGREY);
     my_lcd.drawCentreString("Clear All", 240, btnY2 + 15, 4);
 
-    my_lcd.fillRoundRect(330, btnY2, 140, 50, 5, TFT_BLUE);
+    my_lcd.fillRoundRect(330,
+                         btnY2,
+                         140,
+                         50,
+                         5,
+                         ui.syncAvailable ? TFT_BLUE : TFT_DARKGREY);
     my_lcd.drawRoundRect(330, btnY2, 140, 50, 5, WHITE);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Push Sync", 400, btnY2 + 15, 4);
@@ -1843,9 +2088,45 @@ void setup(void) {
   sessionStorage.begin();
   // Recovery may scan the entire pqlog ring. Start the STM32 UART only after
   // that scan so its finite RX buffer cannot overflow during boot recovery.
-  Serial1.setRxBufferSize(8192);
+  // HardwareSerial installs its IDF RX ring through malloc(). Temporarily
+  // raise the internal-allocation preference above this bounded ring size so
+  // the buffer remains accessible while external-memory cache is unavailable.
+  const size_t internalHeapBeforeUart =
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#if CONFIG_SPIRAM_USE_MALLOC
+  heap_caps_malloc_extmem_enable(ACQUISITION_UART_RX_BUFFER_BYTES + 1U);
+#endif
+  const size_t configuredRxBuffer =
+      Serial1.setRxBufferSize(ACQUISITION_UART_RX_BUFFER_BYTES);
   Serial1.setTimeout(10);
-  Serial1.begin(921600, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
+  Serial1.begin(ACQUISITION_UART_BAUD,
+                SERIAL_8N1,
+                STM_RX_PIN,
+                STM_TX_PIN);
+#if CONFIG_SPIRAM_USE_MALLOC
+  heap_caps_malloc_extmem_enable(CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
+#endif
+  const bool fifoThresholdConfigured = Serial1.setRxFIFOFull(
+      ACQUISITION_UART_FIFO_THRESHOLD_BYTES);
+  const size_t internalHeapAfterUart =
+      heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  const size_t internalHeapDelta =
+      internalHeapBeforeUart >= internalHeapAfterUart
+          ? internalHeapBeforeUart - internalHeapAfterUart
+          : 0U;
+  const bool rxBufferInternal =
+      internalHeapDelta >= ACQUISITION_UART_RX_BUFFER_BYTES;
+  if (configuredRxBuffer != ACQUISITION_UART_RX_BUFFER_BYTES ||
+      !fifoThresholdConfigured || !rxBufferInternal) {
+    Serial.println(
+        "UART acquisition error: internal RX buffering could not be verified");
+  }
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  uartRxBufferConfiguredBytes = static_cast<uint32_t>(configuredRxBuffer);
+  uartRxInternalHeapDeltaBytes = static_cast<uint32_t>(internalHeapDelta);
+  uartRxBufferInternal = rxBufferInternal;
+  Serial1.onReceiveError(handleStm32UartReceiveError);
+#endif
   sessionLogger.begin(sessionStorage, wallClockService);
   firebaseBridge.begin(sessionStorage, sessionLogger);
   sessionUiController.begin(sessionLogger, sessionStorage, firebaseBridge);
