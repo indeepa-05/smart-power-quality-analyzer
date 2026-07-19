@@ -25,6 +25,14 @@
 #error "Define FIREBASE_ROOT_CA to a trusted PEM certificate when TLS test mode is disabled"
 #endif
 
+static_assert(sizeof(FIREBASE_DEVICE_ID) - 1U <
+                  SESSION_SYNC_DEVICE_ID_BYTES,
+              "The public device identifier must fit firmware/cloud schemas");
+
+const char* FirebaseBridge::deviceId() {
+  return FIREBASE_DEVICE_ID;
+}
+
 namespace {
 
 constexpr uint32_t kMinimumPublishIntervalMs = 500;

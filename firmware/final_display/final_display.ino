@@ -8,9 +8,13 @@
 #include "FirebaseBridge.h"
 #include "SessionLogger.h"
 #include "SessionStorage.h"
+#include "SessionUiController.h"
 #include "FlashRecordCodec.h"
 #include "WallClockService.h"
+#include "ProvisioningConfig.h"
+#include <driver/gpio.h>
 #include <esp_timer.h>
+#include <string.h>
 
 // --- UART Pin Definitions for STM32 ---
 #define STM_RX_PIN 6 // Connect to STM32 TX
@@ -22,6 +26,38 @@
 #define ENC_SW 5
 #define BTN_SEL 38
 #define BTN_BACK 39
+
+// Board-level safety output. Software can enforce this only after application
+// startup; use an external pull-down when GPIO15 must also be LOW at power-up.
+constexpr gpio_num_t HARDWARE_HOLD_LOW_GPIO = GPIO_NUM_15;
+static_assert(static_cast<int>(HARDWARE_HOLD_LOW_GPIO) == 15,
+              "The board hold-low output must remain GPIO15");
+static_assert(static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != STM_RX_PIN &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != STM_TX_PIN &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != ENC_A &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != ENC_B &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != ENC_SW &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != BTN_SEL &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != BTN_BACK,
+              "GPIO15 must not conflict with UART or user-input pins");
+static_assert(static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TOUCH_FT6336_SCL &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) !=
+                      TOUCH_FT6336_SDA &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) !=
+                      TOUCH_FT6336_INT &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) !=
+                      TOUCH_FT6336_RST,
+              "GPIO15 must not conflict with touch-controller pins");
+#if defined(TFT_MOSI) && defined(TFT_MISO) && defined(TFT_SCLK) && \
+    defined(TFT_CS) && defined(TFT_DC) && defined(TFT_RST)
+static_assert(static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_MOSI &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_MISO &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_SCLK &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_CS &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_DC &&
+                  static_cast<int>(HARDWARE_HOLD_LOW_GPIO) != TFT_RST,
+              "GPIO15 must not conflict with the active TFT pin map");
+#endif
 
 // --- UART & Packet Definitions ---
 #define SAMPLES 1024
@@ -52,18 +88,23 @@ FirebaseBridge firebaseBridge;
 SessionLogger sessionLogger;
 SessionStorage sessionStorage;
 WallClockService wallClockService;
+SessionUiController sessionUiController;
+bool gpio15HoldLowConfigured = false;
 
 // --- Timing Globals ---
 uint32_t lastUIUpdate = 0;
 const uint32_t UI_REFRESH_RATE = 500; 
+const uint32_t LOG_STORAGE_REFRESH_RATE = 300;
+const uint32_t FOOTER_CLOCK_REFRESH_RATE = 1000;
 
 uint32_t lastGraphUpdate = 0;
 const uint32_t GRAPH_REFRESH_RATE = 100; 
 
-// RTC Simulation Globals
-int sysYear = 2026, sysMonth = 7, sysDay = 11;
-int sysHour = 12, sysMinute = 30, sysSecond = 0;
-unsigned long lastTimeTick = 0;
+char systemFooterClockText[64] =
+    "Sys Clock:  ---- / -- / --   --:--";
+uint32_t lastFooterClockRefreshMs = 0U;
+bool footerClockCacheInitialized = false;
+bool footerClockHasValidTime = false;
 
 // --- UI Globals ---
 TFT_eSPI my_lcd = TFT_eSPI();
@@ -87,7 +128,7 @@ TFT_eSPI my_lcd = TFT_eSPI();
 // --- Screen States ---
 enum ScreenState {
   SPLASH_SCREEN,
-  SETUP_DATETIME_SCREEN,
+  SETUP_DATETIME_SCREEN,  // Reserved legacy value; no runtime route enters it.
   HOME_SCREEN,
   MENU_SCREEN,
   MEASUREMENTS_SCREEN,
@@ -122,8 +163,6 @@ FocusRect currentFocusElements[10];
 int currentFocusCount = 0;
 int currentFocusIndex = 0;
 int lastFocusIndex = -1;
-bool isEditingParam = false; // Used for Date/Time editing
-
 volatile int encoderDelta = 0;
 
 // --- Forward Declarations ---
@@ -134,10 +173,20 @@ void updateFFTGraphRealTime(bool isVoltage);
 void defineFocusElements();
 void drawFocus();
 void drawSystemFooter();
+bool refreshSystemFooterClockCache(bool force);
+void serviceSystemFooterClock();
+void drawStartupConnectionStatus(const char* message, uint16_t color);
+void drawStartupProvisioningInfo();
+void updateLogStorageIndicators(const SessionUiSnapshot& ui, bool force);
 void handleInteraction(int16_t x, int16_t y);
 bool startLoggingSession();
 bool requestLoggingStop();
+bool requestSessionSynchronization();
+SessionUiClearAction requestRetainedSessionClear();
 void synchronizeLoggingState();
+bool configureGpio15HeldLow();
+const char* sessionUiMessageText(SessionUiMessage message);
+uint16_t sessionUiMessageColor(SessionUiMessage message);
 
 #if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
 void processSessionStorageTestConsole();
@@ -182,36 +231,148 @@ bool isBackPressed() {
     return false;
 }
 
+bool configureGpio15HeldLow() {
+    // Load the LOW output latch before enabling the driver to minimize any
+    // application-controlled HIGH transient, then assert LOW once more.
+    const esp_err_t preloadResult =
+        gpio_set_level(HARDWARE_HOLD_LOW_GPIO, 0U);
+    const esp_err_t directionResult =
+        gpio_set_direction(HARDWARE_HOLD_LOW_GPIO, GPIO_MODE_OUTPUT);
+    const esp_err_t finalLevelResult =
+        gpio_set_level(HARDWARE_HOLD_LOW_GPIO, 0U);
+    return preloadResult == ESP_OK && directionResult == ESP_OK &&
+           finalLevelResult == ESP_OK;
+}
+
 bool startLoggingSession() {
-    if (isLogging) {
-        return false;
-    }
-
-    if (!sessionLogger.startSession(logIntervals[currentLogIntervalIdx])) {
-        return false;
-    }
-
+    const SessionUiRequestDecision decision = sessionUiController.requestStart(
+        static_cast<uint32_t>(logIntervals[currentLogIntervalIdx]));
     screenNeedsUpdate = true;
-    return true;
+    return decision == SessionUiRequestDecision::Allowed;
 }
 
 bool requestLoggingStop() {
-    if (!isLogging || !sessionLogger.stopSession()) {
-        return false;
+    const SessionUiRequestDecision decision =
+        sessionUiController.requestStop();
+    const bool accepted = decision == SessionUiRequestDecision::Allowed ||
+                          decision == SessionUiRequestDecision::Idempotent;
+    if (accepted) {
+        isLogging = false;
     }
-
-    isLogging = false;
     screenNeedsUpdate = true;
-    return true;
+    return accepted;
+}
+
+bool requestSessionSynchronization() {
+    const SessionUiRequestDecision decision =
+        sessionUiController.requestSync();
+    screenNeedsUpdate = true;
+    return decision == SessionUiRequestDecision::Allowed ||
+           decision == SessionUiRequestDecision::Idempotent ||
+           decision == SessionUiRequestDecision::AlreadySynchronized;
+}
+
+SessionUiClearAction requestRetainedSessionClear() {
+    const SessionUiClearAction action =
+        sessionUiController.requestClear(millis());
+    screenNeedsUpdate = true;
+    return action;
 }
 
 void synchronizeLoggingState() {
-    const bool loggerActive = sessionLogger.isActive();
+    static bool snapshotInitialized = false;
+    static SessionUiSnapshot previous{};
+    sessionUiController.service(millis(), currentState == LOG_SCREEN);
+    const SessionUiSnapshot current = sessionUiController.getSnapshot();
+    const bool loggerActive =
+        current.loggerState == SessionLoggerState::Active;
     if (isLogging != loggerActive) {
         isLogging = loggerActive;
-        if (currentState == LOG_SCREEN) {
-            screenNeedsUpdate = true;
-        }
+    }
+
+    const bool changed = !snapshotInitialized ||
+        previous.message != current.message ||
+        previous.loggerState != current.loggerState ||
+        previous.persistentState != current.persistentState ||
+        previous.localSynchronizationState !=
+            current.localSynchronizationState ||
+        previous.storageAvailable != current.storageAvailable ||
+        previous.recoveryBlocked != current.recoveryBlocked ||
+        previous.uploadedRecords != current.uploadedRecords ||
+        previous.currentChunk != current.currentChunk ||
+        previous.totalChunks != current.totalChunks ||
+        previous.clearConfirmationArmed != current.clearConfirmationArmed ||
+        previous.clearInProgress != current.clearInProgress ||
+        previous.clearCompleted != current.clearCompleted;
+    previous = current;
+    snapshotInitialized = true;
+    if (changed && currentState == LOG_SCREEN) {
+        screenNeedsUpdate = true;
+    }
+    const bool storageEstimatePhase =
+        current.loggerState == SessionLoggerState::Starting ||
+        current.loggerState == SessionLoggerState::Active ||
+        current.loggerState == SessionLoggerState::Stopping;
+    if (currentState == LOG_SCREEN && !screenNeedsUpdate &&
+        storageEstimatePhase) {
+        updateLogStorageIndicators(current, false);
+    }
+}
+
+const char* sessionUiMessageText(SessionUiMessage message) {
+    switch (message) {
+        case SessionUiMessage::Standby: return "Standby";
+        case SessionUiMessage::Starting: return "Starting";
+        case SessionUiMessage::Logging: return "Logging";
+        case SessionUiMessage::Stopping: return "Stopping";
+        case SessionUiMessage::Draining: return "Draining";
+        case SessionUiMessage::Finalized: return "Finalized";
+        case SessionUiMessage::Recovered: return "Recovered";
+        case SessionUiMessage::StartFailed: return "Start failed";
+        case SessionUiMessage::StopFailed: return "Stop failed";
+        case SessionUiMessage::WaitingForWifi: return "Waiting for Wi-Fi";
+        case SessionUiMessage::Uploading: return "Uploading";
+        case SessionUiMessage::Verifying: return "Verifying";
+        case SessionUiMessage::Synced: return "Synced";
+        case SessionUiMessage::SyncFailed: return "Sync failed";
+        case SessionUiMessage::ClearConfirmation: return "Press Clear All again";
+        case SessionUiMessage::ClearUnsyncedConfirmation: return "Unsynced data will be deleted";
+        case SessionUiMessage::Clearing: return "Clearing...";
+        case SessionUiMessage::StorageCleared: return "Storage cleared";
+        case SessionUiMessage::ClearFailed: return "Clear failed";
+        case SessionUiMessage::StorageError: return "Storage error";
+        default: return "Standby";
+    }
+}
+
+uint16_t sessionUiMessageColor(SessionUiMessage message) {
+    switch (message) {
+        case SessionUiMessage::Logging:
+        case SessionUiMessage::Finalized:
+        case SessionUiMessage::Synced:
+        case SessionUiMessage::StorageCleared:
+            return TFT_GREEN;
+        case SessionUiMessage::Starting:
+        case SessionUiMessage::Stopping:
+        case SessionUiMessage::Draining:
+        case SessionUiMessage::Recovered:
+        case SessionUiMessage::WaitingForWifi:
+        case SessionUiMessage::Verifying:
+        case SessionUiMessage::ClearConfirmation:
+        case SessionUiMessage::ClearUnsyncedConfirmation:
+        case SessionUiMessage::Clearing:
+            return TFT_ORANGE;
+        case SessionUiMessage::Uploading:
+            return TFT_CYAN;
+        case SessionUiMessage::StartFailed:
+        case SessionUiMessage::StopFailed:
+        case SessionUiMessage::SyncFailed:
+        case SessionUiMessage::ClearFailed:
+        case SessionUiMessage::StorageError:
+            return TFT_RED;
+        case SessionUiMessage::Standby:
+        default:
+            return TFT_DARKGREY;
     }
 }
 
@@ -300,12 +461,18 @@ void printSessionStorageTestStatus() {
     const SessionLoggerStatus logger = sessionLogger.getStatus();
     const SessionStorageStatus storage = sessionStorage.getStatus();
     const WallClockServiceStatus wallClock = wallClockService.getStatus();
+    const SessionUiSnapshot ui = sessionUiController.getSnapshot();
 
     Serial.println("Stage 3 status:");
     Serial.print("  runtime state: ");
     Serial.println(sessionLoggerStateText(logger.state));
     Serial.print("  persistent state: ");
     Serial.println(persistentSessionStateText(storage.persistentSessionState));
+    Serial.printf("  clear armed/in progress/completed/succeeded: %s/%s/%s/%s\n",
+                  ui.clearConfirmationArmed ? "yes" : "no",
+                  ui.clearInProgress ? "yes" : "no",
+                  ui.clearCompleted ? "yes" : "no",
+                  ui.clearSucceeded ? "yes" : "no");
     Serial.print("  initialized/storage available: ");
     Serial.print(logger.initialized ? "yes" : "no");
     Serial.print("/");
@@ -321,6 +488,11 @@ void printSessionStorageTestStatus() {
                   wallClock.sntpConfigured ? "yes" : "no",
                   wallClock.systemClockValid ? "yes" : "no",
                   static_cast<unsigned long long>(wallClock.currentUnixEpochMs));
+    Serial.printf("  GPIO15 configured/intended/readback: %s/LOW/%s\n",
+                  gpio15HoldLowConfigured ? "yes" : "no",
+                  gpio_get_level(HARDWARE_HOLD_LOW_GPIO) == 0
+                      ? "LOW"
+                      : "HIGH");
     Serial.printf("  start anchor valid/epoch/uptime/boot: %s/%llu/%llu/%u\n",
                   storage.startWallClockValid ? "yes" : "no",
                   static_cast<unsigned long long>(storage.startWallClockUnixMs),
@@ -393,16 +565,6 @@ void printSessionStorageTestStatus() {
 }
 
 void processSessionStorageTestConsole() {
-    static bool clearArmed = false;
-    static uint32_t clearDeadlineMs = 0U;
-    constexpr uint32_t clearConfirmationWindowMs = 5000U;
-
-    if (clearArmed &&
-        static_cast<int32_t>(millis() - clearDeadlineMs) >= 0) {
-        clearArmed = false;
-        Serial.println("Stage 3 retained-session clear confirmation expired");
-    }
-
     while (Serial.available() > 0) {
         const char command = static_cast<char>(Serial.read());
         switch (command) {
@@ -427,41 +589,36 @@ void processSessionStorageTestConsole() {
                 printSessionStorageTestStatus();
                 break;
             case 'c':
-            case 'C':
-#if SESSION_SYNC_TEST_CONSOLE
-                if (sessionSyncOperationActive(
-                        firebaseBridge.getSessionSyncStatus().state)) {
-                    Serial.println("Stage 3 retained-session clear blocked while sync is active");
-                    break;
-                }
-#endif
-                clearArmed = true;
-                clearDeadlineMs = millis() + clearConfirmationWindowMs;
-                Serial.println("Stage 3 retained-session clear armed; press Y within 5 seconds");
-                break;
-            case 'y':
-            case 'Y':
-                if (!clearArmed ||
-                    static_cast<int32_t>(millis() - clearDeadlineMs) >= 0) {
-                    clearArmed = false;
-                    Serial.println("Stage 3 retained-session clear not armed");
+            case 'C': {
+                const SessionUiClearAction action =
+                    sessionUiController.armClear(millis());
+                if (action == SessionUiClearAction::Armed) {
+                    Serial.println("Stage 3 retained-session clear armed; press Y within 5 seconds");
+                } else if (action == SessionUiClearAction::AlreadyInProgress) {
+                    Serial.println("Stage 3 retained-session clear already in progress");
                 } else {
-#if SESSION_SYNC_TEST_CONSOLE
-                    if (sessionSyncOperationActive(
-                            firebaseBridge.getSessionSyncStatus().state)) {
-                        clearArmed = false;
-                        Serial.println("Stage 3 retained-session clear blocked while sync is active");
-                        break;
-                    }
-#endif
-                    clearArmed = false;
-                    Serial.println(sessionLogger.clearRetainedSession()
-                                       ? "Stage 3 retained-session clear requested"
-                                       : "Stage 3 retained-session clear failed");
+                    Serial.println("Stage 3 retained-session clear blocked");
                 }
                 break;
+            }
+            case 'y':
+            case 'Y': {
+                const SessionUiClearAction action =
+                    sessionUiController.confirmClear(millis());
+                if (action == SessionUiClearAction::NotArmed) {
+                    Serial.println("Stage 3 retained-session clear not armed");
+                } else if (action == SessionUiClearAction::Requested) {
+                    Serial.println("Stage 3 retained-session clear requested");
+                } else if (action == SessionUiClearAction::AlreadyInProgress) {
+                    Serial.println("Stage 3 retained-session clear already in progress");
+                } else {
+                    Serial.println("Stage 3 retained-session clear failed");
+                }
+                break;
+            }
             case 'v':
             case 'V':
+                sessionUiController.cancelClearConfirmation();
 #if SESSION_SYNC_TEST_CONSOLE
                 if (sessionSyncOperationActive(
                         firebaseBridge.getSessionSyncStatus().state)) {
@@ -476,13 +633,13 @@ void processSessionStorageTestConsole() {
 #if SESSION_SYNC_TEST_CONSOLE
             case 'u':
             case 'U':
-                Serial.println(firebaseBridge.requestSessionUpload()
+                Serial.println(requestSessionSynchronization()
                                    ? "Stage 4 sync requested"
                                    : "Stage 4 sync request rejected");
                 break;
             case 'x':
             case 'X':
-                firebaseBridge.cancelSessionUpload();
+                sessionUiController.requestSyncCancellation();
                 Serial.println("Stage 4 upload cancellation requested");
                 break;
             case 'q':
@@ -830,49 +987,84 @@ void updateFFTGraphRealTime(bool isVoltage) {
 
 // --- Drawing Functions ---
 
-void drawSystemFooter() {
-    my_lcd.fillRect(0, 300, 480, 20, TFT_DARKGREY);
-    char timeBuf[64];
-    sprintf(timeBuf, "Sys Clock:  %04d / %02d / %02d   %02d:%02d", sysYear, sysMonth, sysDay, sysHour, sysMinute);
-    my_lcd.setTextColor(WHITE, TFT_DARKGREY);
-    my_lcd.drawCentreString(timeBuf, 240, 302, 2);
+bool refreshSystemFooterClockCache(bool force) {
+    const uint32_t nowMs = millis();
+    if (!force && footerClockCacheInitialized &&
+        static_cast<uint32_t>(nowMs - lastFooterClockRefreshMs) <
+            FOOTER_CLOCK_REFRESH_RATE) {
+        return false;
+    }
+    footerClockCacheInitialized = true;
+    lastFooterClockRefreshMs = nowMs;
+
+    struct tm sriLankaTime{};
+    char updatedText[sizeof(systemFooterClockText)];
+    if (wallClockService.readSriLankaLocalTime(sriLankaTime)) {
+        snprintf(updatedText,
+                 sizeof(updatedText),
+                 "Sys Clock:  %04d / %02d / %02d   %02d:%02d",
+                 sriLankaTime.tm_year + 1900,
+                 sriLankaTime.tm_mon + 1,
+                 sriLankaTime.tm_mday,
+                 sriLankaTime.tm_hour,
+                 sriLankaTime.tm_min);
+        footerClockHasValidTime = true;
+    } else if (!footerClockHasValidTime) {
+        snprintf(updatedText,
+                 sizeof(updatedText),
+                 "Sys Clock:  ---- / -- / --   --:--");
+    } else {
+        // Once synchronized, retain the last authoritative display value if
+        // the system clock is temporarily unavailable.
+        return false;
+    }
+
+    if (strcmp(updatedText, systemFooterClockText) == 0) {
+        return false;
+    }
+    snprintf(systemFooterClockText,
+             sizeof(systemFooterClockText),
+             "%s",
+             updatedText);
+    return true;
 }
 
-void drawSetupDateTimeScreen() {
-  my_lcd.fillScreen(IND_BG);
-  drawSystemHeader("System Initialization");
+void serviceSystemFooterClock() {
+    if (refreshSystemFooterClockCache(false) &&
+        currentState != SPLASH_SCREEN && !screenNeedsUpdate) {
+        drawSystemFooter();
+    }
+}
 
-  my_lcd.setTextColor(IND_WARN);
-  my_lcd.drawCentreString("RTC Not Detected. Please Verify Time.", 240, 55, 2);
+void drawSystemFooter() {
+    refreshSystemFooterClockCache(false);
+    my_lcd.fillRect(0, 300, 480, 20, TFT_DARKGREY);
+    my_lcd.setTextColor(WHITE, TFT_DARKGREY);
+    my_lcd.drawCentreString(systemFooterClockText, 240, 302, 2);
+}
 
-  my_lcd.drawRoundRect(150, 90, 70, 45, 5, WHITE);
-  my_lcd.drawRoundRect(230, 90, 45, 45, 5, WHITE);
-  my_lcd.drawRoundRect(285, 90, 45, 45, 5, WHITE);
+void drawStartupConnectionStatus(const char* message, uint16_t color) {
+  my_lcd.fillRect(0, 230, 480, 25, IND_BG);
+  my_lcd.setTextColor(color, IND_BG);
+  my_lcd.drawCentreString(message != nullptr ? message : "", 240, 235, 2);
+}
 
-  my_lcd.setTextColor(WHITE);
-  my_lcd.drawCentreString(String(sysYear), 185, 100, 4);
-  my_lcd.drawCentreString(".", 225, 100, 4);
-  my_lcd.drawCentreString(String(sysMonth), 252, 100, 4);
-  my_lcd.drawCentreString(".", 280, 100, 4);
-  my_lcd.drawCentreString(String(sysDay), 307, 100, 4);
-
-  my_lcd.drawRoundRect(172, 150, 60, 45, 5, WHITE);
-  my_lcd.drawCentreString(":", 239, 160, 4);
-  my_lcd.drawRoundRect(247, 150, 60, 45, 5, WHITE);
-
-  my_lcd.drawCentreString(String(sysHour), 202, 160, 4);
-  
-  char minBuf[4];
-  sprintf(minBuf, "%02d", sysMinute);
-  my_lcd.drawCentreString(minBuf, 277, 160, 4);
-
-  my_lcd.setTextColor(TFT_LIGHTGREY);
-  my_lcd.drawCentreString("(Press to Edit, Rotate to Change Values)", 240, 215, 2);
-
-  my_lcd.fillRoundRect(140, 240, 200, 45, 5, TFT_GREEN);
-  my_lcd.drawRoundRect(140, 240, 200, 45, 5, WHITE);
-  my_lcd.setTextColor(IND_BG); 
-  my_lcd.drawCentreString("Save & Start", 240, 250, 4);
+void drawStartupProvisioningInfo() {
+  my_lcd.setTextColor(IND_ACCENT, IND_BG);
+  char row[48];
+  snprintf(row, sizeof(row), "Device ID: %s", FirebaseBridge::deviceId());
+  my_lcd.drawString(row, 10, 48, 2);
+  snprintf(
+      row, sizeof(row), "Setup Wi-Fi: %s", ProvisioningConfig::kPortalSsid);
+  my_lcd.drawString(row, 10, 74, 2);
+  const char* password = ProvisioningConfig::kStartupPortalPassword;
+  snprintf(row,
+           sizeof(row),
+           "Password: %s",
+           (password != nullptr && password[0] != '\0')
+               ? password
+               : "Open network");
+  my_lcd.drawString(row, 10, 100, 2);
 }
 
 void drawSplashScreen() {
@@ -888,6 +1080,10 @@ void drawSplashScreen() {
   my_lcd.drawLine(midX - 30, logoY + 1, midX - 10, logoY - 29, IND_WARN);
   my_lcd.drawLine(midX - 10, logoY - 29, midX + 10, logoY + 31, IND_WARN);
   my_lcd.drawLine(midX + 10, logoY + 31, midX + 30, logoY + 1, IND_WARN);
+
+  // Public provisioning details are drawn before WiFiManager can block in
+  // autoConnect(), and status updates below never clear this region.
+  drawStartupProvisioningInfo();
   
   my_lcd.setTextColor(IND_TEXT, IND_BG);
   my_lcd.drawCentreString("Power Quality", midX, 150, 4);
@@ -898,37 +1094,39 @@ void drawSplashScreen() {
   int barY = 260;
   my_lcd.drawRect(barX, barY, barWidth, 15, IND_TEXT);
 
-  my_lcd.fillRect(0, 230, 480, 25, IND_BG); 
-  my_lcd.drawCentreString("Initializing Core...", midX, 235, 2);
+  drawStartupConnectionStatus("Initializing Core...", IND_TEXT);
   my_lcd.fillRect(barX + 2, barY + 2, (barWidth / 4) * 1 - 4, 11, IND_ACCENT);
   delay(600); 
 
-  my_lcd.fillRect(0, 230, 480, 25, IND_BG); 
-  my_lcd.drawCentreString("Connecting to Network...", midX, 235, 2);
+  drawStartupConnectionStatus("Connecting...", IND_TEXT);
   my_lcd.fillRect(barX + 2, barY + 2, (barWidth / 4) * 2 - 4, 11, IND_ACCENT);
   
   WiFiManager wm;
   wm.setConnectTimeout(10); 
   wm.setConfigPortalTimeout(180); 
-  isWifiConnected = wm.autoConnect("Analyzer_Setup", "password123");
+  wm.setAPCallback([](WiFiManager*) {
+    drawStartupConnectionStatus("Configuration portal active", IND_WARN);
+  });
+  isWifiConnected = wm.autoConnect(
+      ProvisioningConfig::kPortalSsid,
+      ProvisioningConfig::kStartupPortalPassword);
 
-  my_lcd.fillRect(0, 230, 480, 25, IND_BG); 
-  my_lcd.drawCentreString("Calibrating Sensors...", midX, 235, 2);
+  drawStartupConnectionStatus(
+      isWifiConnected ? "Connected - Calibrating..."
+                      : "Connection failed - Offline mode",
+      isWifiConnected ? TFT_GREEN : TFT_RED);
   my_lcd.fillRect(barX + 2, barY + 2, (barWidth / 4) * 3 - 4, 11, IND_ACCENT);
   delay(600); 
 
-  my_lcd.fillRect(0, 230, 480, 25, IND_BG); 
   if (isWifiConnected) {
-    my_lcd.setTextColor(TFT_GREEN, IND_BG);
-    my_lcd.drawCentreString("System Ready (WiFi Online)", midX, 235, 2);
+    drawStartupConnectionStatus("System Ready (WiFi Online)", TFT_GREEN);
   } else {
-    my_lcd.setTextColor(TFT_DARKGREY, IND_BG);
-    my_lcd.drawCentreString("System Ready (Offline Mode)", midX, 235, 2);
+    drawStartupConnectionStatus("System Ready (Offline Mode)", TFT_DARKGREY);
   }
   my_lcd.fillRect(barX + 2, barY + 2, (barWidth / 4) * 4 - 4, 11, IND_ACCENT);
   delay(1000); 
   
-  currentState = SETUP_DATETIME_SCREEN;
+  currentState = HOME_SCREEN;
   screenNeedsUpdate = true;
 }
 
@@ -1077,7 +1275,67 @@ void drawMeasurementsScreen() {
     }
 }
 
+void updateLogStorageIndicators(const SessionUiSnapshot& ui, bool force) {
+    static uint64_t lastUsedRecords = UINT64_MAX;
+    static uint64_t lastRemainingRecords = UINT64_MAX;
+    static uint32_t lastCapacity = UINT32_MAX;
+    static uint32_t lastFilledPercent = UINT32_MAX;
+    static uint32_t lastRefreshMs = 0U;
+
+    const uint32_t nowMs = millis();
+    if (!force &&
+        static_cast<uint32_t>(nowMs - lastRefreshMs) <
+            LOG_STORAGE_REFRESH_RATE) {
+        return;
+    }
+    if (!force &&
+        lastUsedRecords == ui.effectiveUsedRecords &&
+        lastRemainingRecords == ui.remainingRecords &&
+        lastCapacity == ui.maximumRecords &&
+        lastFilledPercent == ui.storageFilledPercent) {
+        lastRefreshMs = nowMs;
+        return;
+    }
+
+    constexpr int barX = 20;
+    constexpr int barY = 50;
+    constexpr int barW = 440;
+    constexpr int barInteriorWidth = barW - 4;
+    my_lcd.fillRoundRect(
+        barX + 2, barY + 22, barInteriorWidth, 21, 4, IND_BG);
+    int fillWidth = 0;
+    if (ui.maximumRecords > 0U) {
+        fillWidth = static_cast<int>(
+            (ui.effectiveUsedRecords *
+             static_cast<uint64_t>(barInteriorWidth)) /
+            ui.maximumRecords);
+        if (fillWidth > barInteriorWidth) fillWidth = barInteriorWidth;
+    }
+    if (fillWidth > 4) {
+        my_lcd.fillRoundRect(
+            barX + 2, barY + 22, fillWidth, 21, 4, TFT_ORANGE);
+    }
+
+    my_lcd.fillRect(0, barY + 48, 480, 20, IND_BG);
+    my_lcd.setTextColor(WHITE, IND_BG);
+    char storageText[48];
+    snprintf(storageText,
+             sizeof(storageText),
+             "%llu Used | %llu Rem (%u%%)",
+             static_cast<unsigned long long>(ui.effectiveUsedRecords),
+             static_cast<unsigned long long>(ui.remainingRecords),
+             static_cast<unsigned>(ui.storageFilledPercent));
+    my_lcd.drawCentreString(storageText, 240, barY + 50, 2);
+
+    lastUsedRecords = ui.effectiveUsedRecords;
+    lastRemainingRecords = ui.remainingRecords;
+    lastCapacity = ui.maximumRecords;
+    lastFilledPercent = ui.storageFilledPercent;
+    lastRefreshMs = nowMs;
+}
+
 void drawLogScreen() {
+    const SessionUiSnapshot ui = sessionUiController.getSnapshot();
     my_lcd.fillScreen(IND_BG);
     drawSystemHeader("Data Log & Sync");
 
@@ -1087,36 +1345,84 @@ void drawLogScreen() {
     my_lcd.setTextColor(TFT_LIGHTGREY);
     my_lcd.drawString("Local Storage Capacity (16MB Flash)", barX, barY, 2);
     my_lcd.drawRoundRect(barX, barY + 20, barW, 25, 4, WHITE);
-    
-    int fillWidth = (barW * 75) / 100;
-    my_lcd.fillRoundRect(barX + 2, barY + 22, fillWidth - 4, 21, 4, TFT_ORANGE);
-    my_lcd.setTextColor(WHITE);
-    my_lcd.drawCentreString("11.2 MB Used / 14.0 MB Total", 240, barY + 50, 2);
+    updateLogStorageIndicators(ui, true);
 
     int statY = 130;
     my_lcd.setTextColor(TFT_LIGHTGREY);
     my_lcd.drawString("Status :", 20, statY, 2);
     
-    if (isLogging) {
-        my_lcd.setTextColor(TFT_GREEN);
-        my_lcd.drawString("Recording", 140, statY, 2);
+    my_lcd.setTextColor(sessionUiMessageColor(ui.message));
+    char statusText[40];
+    if ((ui.message == SessionUiMessage::Uploading ||
+         ui.message == SessionUiMessage::Verifying) &&
+        ui.totalChunks > 0U) {
+        snprintf(statusText,
+                 sizeof(statusText),
+                 "%s %u/%u",
+                 sessionUiMessageText(ui.message),
+                 static_cast<unsigned>(ui.currentChunk),
+                 static_cast<unsigned>(ui.totalChunks));
     } else {
-        my_lcd.setTextColor(TFT_DARKGREY);
-        my_lcd.drawString("Standby", 140, statY, 2);
+        snprintf(statusText,
+                 sizeof(statusText),
+                 "%s",
+                 sessionUiMessageText(ui.message));
     }
+    my_lcd.drawString(statusText, 140, statY, 2);
     
     my_lcd.setTextColor(TFT_LIGHTGREY);
     my_lcd.drawString("Unsynced Data :", 20, statY + 20, 2);
     my_lcd.setTextColor(WHITE);
-    my_lcd.drawString("1.24 MB", 140, statY + 20, 2);
+    char unsyncedText[40];
+    if (ui.clearConfirmationArmed) {
+        snprintf(unsyncedText,
+                 sizeof(unsyncedText),
+                 "Press Clear All again");
+    } else if (ui.uploadInProgress && ui.retainedRecords > 0U) {
+        const uint32_t percent = static_cast<uint32_t>(
+            (ui.uploadedRecords * 100U) / ui.retainedRecords);
+        snprintf(unsyncedText,
+                 sizeof(unsyncedText),
+                 "%llu/%llu Records (%u%%)",
+                 static_cast<unsigned long long>(ui.uploadedRecords),
+                 static_cast<unsigned long long>(ui.retainedRecords),
+                 static_cast<unsigned>(percent > 100U ? 100U : percent));
+    } else if (ui.synchronized) {
+        snprintf(unsyncedText, sizeof(unsyncedText), "None (Synced)");
+    } else if (ui.retainedRecords == 0U) {
+        snprintf(unsyncedText, sizeof(unsyncedText), "None");
+    } else {
+        snprintf(unsyncedText,
+                 sizeof(unsyncedText),
+                 "%llu Records",
+                 static_cast<unsigned long long>(ui.retainedRecords));
+    }
+    my_lcd.drawString(unsyncedText, 140, statY + 20, 2);
 
     int btnY1 = 185;
-    my_lcd.fillRoundRect(70, btnY1, 150, 45, 5, isLogging ? TFT_DARKGREY : TFT_GREEN);
+    const bool startEnabled =
+        ui.loggerState == SessionLoggerState::Idle &&
+        ui.storageAvailable && !ui.recoveryBlocked &&
+        !ui.retainedSessionAvailable;
+    const bool stopEnabled =
+        ui.loggerState == SessionLoggerState::Active ||
+        ui.loggerState == SessionLoggerState::Stopping;
+    my_lcd.fillRoundRect(70,
+                         btnY1,
+                         150,
+                         45,
+                         5,
+                         startEnabled ? TFT_GREEN : TFT_DARKGREY);
     my_lcd.drawRoundRect(70, btnY1, 150, 45, 5, WHITE);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Start Log", 145, btnY1 + 10, 4);
 
-    my_lcd.fillRoundRect(260, btnY1, 150, 45, 5, !isLogging ? TFT_DARKGREY : TFT_ORANGE);
+    my_lcd.fillRoundRect(260,
+                         btnY1,
+                         150,
+                         45,
+                         5,
+                         stopEnabled ? TFT_ORANGE : TFT_DARKGREY);
     my_lcd.drawRoundRect(260, btnY1, 150, 45, 5, WHITE);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("Stop Log", 335, btnY1 + 10, 4);
@@ -1281,9 +1587,10 @@ void drawSettingsScreen() {
     my_lcd.drawRoundRect(col2, row2, btnW, boxH, 5, TFT_LIGHTGREY);
     my_lcd.setTextColor(WHITE);
     my_lcd.drawString("System Clock", col2 + 10, row2 + 10, 2);
-    my_lcd.fillRoundRect(col2 + 10, row2 + 35, btnW - 20, 40, 5, IND_WARN);
-    my_lcd.setTextColor(IND_BG);
-    my_lcd.drawCentreString("Edit Date/Time", col2 + (btnW/2), row2 + 45, 4);
+    my_lcd.fillRoundRect(
+        col2 + 10, row2 + 35, btnW - 20, 40, 5, TFT_DARKGREY);
+    my_lcd.setTextColor(WHITE);
+    my_lcd.drawCentreString("NTP Automatic", col2 + (btnW/2), row2 + 45, 4);
 
     my_lcd.fillRoundRect(10, 255, 120, 40, 5, TFT_RED);
     my_lcd.drawRoundRect(10, 255, 120, 40, 5, WHITE);
@@ -1329,7 +1636,12 @@ void drawAboutScreen() {
     my_lcd.setTextColor(IND_WARN);
     my_lcd.drawString("Project Identity", col2, startY + (lineSpacing * 6), 2);
     my_lcd.setTextColor(WHITE);
-    my_lcd.drawString("Device: PQ-3PH-001", col2, startY + (lineSpacing * 7), 2);
+    char deviceIdentity[40];
+    snprintf(deviceIdentity,
+             sizeof(deviceIdentity),
+             "Device: %s",
+             FirebaseBridge::deviceId());
+    my_lcd.drawString(deviceIdentity, col2, startY + (lineSpacing * 7), 2);
     my_lcd.drawString("Team: ElectroSquad", col2, startY + (lineSpacing * 8), 2);
     my_lcd.drawString("Dept: ENTC", col2, startY + (lineSpacing * 9), 2);
     my_lcd.drawString("University: University of Moratuwa", col2, startY + (lineSpacing * 10), 2);
@@ -1345,15 +1657,26 @@ void startWiFiSetup() {
     my_lcd.setTextColor(WHITE);
     my_lcd.drawCentreString("WiFi Setup Mode", 240, 80, 4);
     my_lcd.setTextColor(IND_ACCENT);
-    my_lcd.drawCentreString("Connect phone to: Analyzer_Setup", 240, 130, 2);
-    my_lcd.drawCentreString("Password: setup123", 240, 160, 2);
+    char provisioningText[48];
+    snprintf(provisioningText,
+             sizeof(provisioningText),
+             "Connect phone to: %s",
+             ProvisioningConfig::kPortalSsid);
+    my_lcd.drawCentreString(provisioningText, 240, 130, 2);
+    snprintf(provisioningText,
+             sizeof(provisioningText),
+             "Password: %s",
+             ProvisioningConfig::kSettingsPortalPassword);
+    my_lcd.drawCentreString(provisioningText, 240, 160, 2);
     my_lcd.setTextColor(TFT_RED);
     my_lcd.drawCentreString("Touch disabled. Wait 3 mins to timeout.", 240, 220, 2);
 
     WiFiManager wm;
     wm.setConfigPortalTimeout(180); 
 
-    if (!wm.startConfigPortal("Analyzer_Setup", "setup123")) {
+    if (!wm.startConfigPortal(
+            ProvisioningConfig::kPortalSsid,
+            ProvisioningConfig::kSettingsPortalPassword)) {
     } else {
         isWifiConnected = true;
     }
@@ -1440,20 +1763,13 @@ void defineFocusElements() {
             currentFocusElements[1] = {345, 250, 120, 45};
             currentFocusCount = 2;
             break;
-        case SETUP_DATETIME_SCREEN:
-            currentFocusElements[0] = {150, 90, 70, 45};  // Year
-            currentFocusElements[1] = {230, 90, 45, 45};  // Month
-            currentFocusElements[2] = {285, 90, 45, 45};  // Day
-            currentFocusElements[3] = {172, 150, 60, 45}; // Hour
-            currentFocusElements[4] = {247, 150, 60, 45}; // Minute
-            currentFocusElements[5] = {140, 240, 200, 45}; // Save & Start
-            currentFocusCount = 6;
-            break;
         case SETTINGS_SCREEN:
             currentFocusElements[0] = {25, 95, 195, 40}; // Fixed alignment for "Connected" contour
             currentFocusElements[1] = {260, 95, 195, 40};
             currentFocusElements[2] = {25, 195, 45, 40};
             currentFocusElements[3] = {175, 195, 45, 40};
+            // Preserve the legacy focus index as a non-navigating NTP status
+            // tile so unrelated Settings focus indexes remain unchanged.
             currentFocusElements[4] = {260, 195, 195, 40};
             currentFocusElements[5] = {10, 255, 120, 40};
             currentFocusCount = 6;
@@ -1494,11 +1810,8 @@ void drawFocus() {
     // Draw high-contrast focus box for the current element
     if (currentFocusIndex >= 0 && currentFocusIndex < currentFocusCount) {
         FocusRect r = currentFocusElements[currentFocusIndex];
-        // Turn RED if we are actively changing the value of this box
-        uint16_t boxColor = isEditingParam ? TFT_RED : TFT_YELLOW; 
-        
-        my_lcd.drawRoundRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 8, boxColor);
-        my_lcd.drawRoundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 9, boxColor);
+        my_lcd.drawRoundRect(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 8, TFT_YELLOW);
+        my_lcd.drawRoundRect(r.x - 4, r.y - 4, r.w + 8, r.h + 8, 9, TFT_YELLOW);
     }
     lastFocusIndex = currentFocusIndex;
 }
@@ -1506,7 +1819,11 @@ void drawFocus() {
 
 // --- Main Setup ---
 void setup(void) {
+  gpio15HoldLowConfigured = configureGpio15HeldLow();
   Serial.begin(115200);
+  if (!gpio15HoldLowConfigured) {
+    Serial.println("GPIO15 LOW configuration failed");
+  }
 #if FLASH_RECORD_CODEC_SELF_TEST
   FlashRecordCodec::runSelfTest();
 #endif
@@ -1519,7 +1836,6 @@ void setup(void) {
   attachInterrupt(digitalPinToInterrupt(ENC_A), encoderISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_B), encoderISR, CHANGE);
   
-  digitalWrite(15,HIGH);
   my_lcd.init();
   my_lcd.setRotation(1); 
   touch_init(my_lcd.width(), my_lcd.height(), my_lcd.getRotation());
@@ -1532,6 +1848,7 @@ void setup(void) {
   Serial1.begin(921600, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
   sessionLogger.begin(sessionStorage, wallClockService);
   firebaseBridge.begin(sessionStorage, sessionLogger);
+  sessionUiController.begin(sessionLogger, sessionStorage, firebaseBridge);
 #if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
   printSessionStorageTestHelp();
 #endif
@@ -1597,8 +1914,15 @@ void handleInteraction(int16_t x, int16_t y) {
                 requestLoggingStop();
             }
             else if (x > 10 && x < 150 && y > 245 && y < 295) {
+                sessionUiController.cancelClearConfirmation();
                 currentState = MENU_SCREEN;
                 screenNeedsUpdate = true;
+            }
+            else if (x > 170 && x < 310 && y > 245 && y < 295) {
+                requestRetainedSessionClear();
+            }
+            else if (x > 330 && x < 470 && y > 245 && y < 295) {
+                requestSessionSynchronization();
             }
             break;
 
@@ -1661,19 +1985,6 @@ void handleInteraction(int16_t x, int16_t y) {
             }
             break;
 
-        case SETUP_DATETIME_SCREEN:
-            if (x > 150 && x < 220 && y > 90 && y < 135) { currentFocusIndex = 0; isEditingParam = true; drawFocus(); }
-            else if (x > 230 && x < 275 && y > 90 && y < 135) { currentFocusIndex = 1; isEditingParam = true; drawFocus(); }
-            else if (x > 285 && x < 330 && y > 90 && y < 135) { currentFocusIndex = 2; isEditingParam = true; drawFocus(); }
-            else if (x > 172 && x < 232 && y > 150 && y < 195) { currentFocusIndex = 3; isEditingParam = true; drawFocus(); }
-            else if (x > 247 && x < 307 && y > 150 && y < 195) { currentFocusIndex = 4; isEditingParam = true; drawFocus(); }
-            else if (x > 140 && x < 340 && y > 240 && y < 285) { 
-                currentState = HOME_SCREEN; 
-                screenNeedsUpdate = true; 
-                isEditingParam = false;
-            }
-            break;
-
         case SETTINGS_SCREEN:
             if (x > 10 && x < 130 && y > 255 && y < 295) {
                 currentState = MENU_SCREEN;
@@ -1694,10 +2005,6 @@ void handleInteraction(int16_t x, int16_t y) {
             }
             else if (x > 175 && x < 220 && y > 195 && y < 235) {
                 if (encoderSensitivity < 10) encoderSensitivity++;
-                screenNeedsUpdate = true;
-            }
-            else if (x > 260 && x < 455 && y > 195 && y < 235) {
-                currentState = SETUP_DATETIME_SCREEN;
                 screenNeedsUpdate = true;
             }
             break;
@@ -1732,24 +2039,12 @@ void loop() {
     synchronizeLoggingState();
     readUART();
     wallClockService.service();
+    serviceSystemFooterClock();
 #if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
     processSessionStorageTestConsole();
 #endif
 
-    // 2. Process System Clock Fake RTC
-    if (millis() - lastTimeTick >= 1000) {
-        lastTimeTick = millis();
-        sysSecond++;
-        if (sysSecond >= 60) {
-            sysSecond = 0;
-            sysMinute++;
-            if (currentState != SPLASH_SCREEN) screenNeedsUpdate = true; // Redraw footer every minute
-        }
-        if (sysMinute >= 60) { sysMinute = 0; sysHour++; }
-        if (sysHour >= 24) { sysHour = 0; sysDay++; }
-    }
-
-    // 3. Draw Static Screens
+    // 2. Draw Static Screens
     if (screenNeedsUpdate) {
         screenNeedsUpdate = false; 
 
@@ -1759,7 +2054,6 @@ void loop() {
             case MENU_SCREEN: drawMenuScreen(); break;
             case MEASUREMENTS_SCREEN: drawMeasurementsScreen(); updateMeasurementsScreenData(); break;
             case LOG_SCREEN: drawLogScreen(); break;
-            case SETUP_DATETIME_SCREEN: drawSetupDateTimeScreen(); break;
             case SETTINGS_SCREEN: drawSettingsScreen(); break;
             case WIFI_MENU_SCREEN: drawWifiMenuScreen(); break;
             case ABOUT_SCREEN: drawAboutScreen(); break;
@@ -1784,23 +2078,13 @@ void loop() {
         }
     }
 
-    // 4. Handle Rotary Encoder Input
+    // 3. Handle Rotary Encoder Input
     if (abs(encoderDelta) >= encoderSensitivity) {
         // Calculate how many distinct UI ticks occurred based on sensitivity
         int ticks = encoderDelta / encoderSensitivity;
         encoderDelta = encoderDelta % encoderSensitivity; // Keep remainder to stay smooth
         
-        if (isEditingParam && currentState == SETUP_DATETIME_SCREEN) {
-            // Apply ticks directly to Date/Time Variables
-            if (currentFocusIndex == 0) sysYear += ticks;
-            else if (currentFocusIndex == 1) { sysMonth += ticks; if(sysMonth>12) sysMonth=1; if(sysMonth<1) sysMonth=12;}
-            else if (currentFocusIndex == 2) { sysDay += ticks; if(sysDay>31) sysDay=1; if(sysDay<1) sysDay=31;}
-            else if (currentFocusIndex == 3) { sysHour += ticks; if(sysHour>23) sysHour=0; if(sysHour<0) sysHour=23;}
-            else if (currentFocusIndex == 4) { sysMinute += ticks; if(sysMinute>59) sysMinute=0; if(sysMinute<0) sysMinute=59;}
-            
-            screenNeedsUpdate = true; // Refresh immediately so they see the change
-        } 
-        else if (currentFocusCount > 0) {
+        if (currentFocusCount > 0) {
             // Normal Navigation behavior
             currentFocusIndex += ticks;
             
@@ -1811,20 +2095,13 @@ void loop() {
         }
     }
 
-    // 5. Handle Hardware Button Input (Select & Back)
+    // 4. Handle Hardware Button Input (Select & Back)
     if (isSelectPressed() && currentFocusCount > 0) {
-        // If we are on Date/Time screen on a parameter box, toggle Edit Mode
-        if (currentState == SETUP_DATETIME_SCREEN && currentFocusIndex < 5) {
-            isEditingParam = !isEditingParam;
-            drawFocus(); // Will instantly turn box RED or YELLOW
-        } else {
-            int16_t simX = currentFocusElements[currentFocusIndex].x + (currentFocusElements[currentFocusIndex].w / 2);
-            int16_t simY = currentFocusElements[currentFocusIndex].y + (currentFocusElements[currentFocusIndex].h / 2);
-            handleInteraction(simX, simY);
-        }
+        int16_t simX = currentFocusElements[currentFocusIndex].x + (currentFocusElements[currentFocusIndex].w / 2);
+        int16_t simY = currentFocusElements[currentFocusIndex].y + (currentFocusElements[currentFocusIndex].h / 2);
+        handleInteraction(simX, simY);
     }
     else if (isBackPressed()) {
-        isEditingParam = false; // Always exit edit mode on back
         switch(currentState) {
             case MENU_SCREEN: handleInteraction(100, 250); break; 
             case MEASUREMENTS_SCREEN: handleInteraction(70, 275); break;
@@ -1834,7 +2111,6 @@ void loop() {
             case FREQUENCY_DOMAIN_MENU: handleInteraction(240, 240); break;
             case GRAPH_VOLTAGE: handleInteraction(75, 275); break;
             case GRAPH_CURRENT: handleInteraction(75, 275); break;
-            case SETUP_DATETIME_SCREEN: handleInteraction(240, 260); break;
             case SETTINGS_SCREEN: handleInteraction(70, 275); break;
             case WIFI_MENU_SCREEN: handleInteraction(125, 255); break;
             case ABOUT_SCREEN: handleInteraction(80, 270); break;
@@ -1842,7 +2118,7 @@ void loop() {
         }
     }
 
-    // 6. Handle Touch Input
+    // 5. Handle Touch Input
     if (touch_touched()) {
         int16_t x = touch_last_x;
         int16_t y = touch_last_y;

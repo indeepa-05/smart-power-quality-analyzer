@@ -8,6 +8,8 @@
 
 constexpr uint64_t WALL_CLOCK_MIN_UNIX_EPOCH_MS = 1704067200000ULL;
 constexpr uint64_t WALL_CLOCK_MICROSECONDS_PER_MILLISECOND = 1000ULL;
+constexpr uint32_t WALL_CLOCK_SRI_LANKA_UTC_OFFSET_SECONDS =
+    (5U * 60U * 60U) + (30U * 60U);
 
 struct WallClockSnapshot {
   uint64_t unixEpochMs;
@@ -37,4 +39,7 @@ class HistoricalTime {
       uint64_t packetCaptureTimestampUs,
       uint32_t packetBootId,
       uint64_t& packetEpochMs);
+  static bool calculateSriLankaDisplayEpochSeconds(
+      uint64_t unixEpochMs,
+      uint64_t& localEpochSeconds);
 };

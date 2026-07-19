@@ -58,9 +58,27 @@ HistoricalTimeError HistoricalTime::calculatePacketEpochMs(
   return HistoricalTimeError::None;
 }
 
+bool HistoricalTime::calculateSriLankaDisplayEpochSeconds(
+    uint64_t unixEpochMs,
+    uint64_t& localEpochSeconds) {
+  localEpochSeconds = 0U;
+  if (!isPlausibleUnixEpochMs(unixEpochMs)) {
+    return false;
+  }
+  const uint64_t utcEpochSeconds = unixEpochMs / 1000U;
+  if (utcEpochSeconds >
+      UINT64_MAX - WALL_CLOCK_SRI_LANKA_UTC_OFFSET_SECONDS) {
+    return false;
+  }
+  localEpochSeconds =
+      utcEpochSeconds + WALL_CLOCK_SRI_LANKA_UTC_OFFSET_SECONDS;
+  return true;
+}
+
 #if WALL_CLOCK_TYPES_HOST_TEST
 
 #include <stdio.h>
+#include <time.h>
 
 namespace {
 
@@ -127,6 +145,35 @@ int main() {
              validStart.bootId,
              packetEpochMs) == HistoricalTimeError::CaptureBeforeAnchor,
          "capture before anchor rejection");
+
+  uint64_t localEpochSeconds = 0U;
+  expect(HistoricalTime::calculateSriLankaDisplayEpochSeconds(
+             1704067200000ULL,
+             localEpochSeconds) &&
+             localEpochSeconds == 1704087000ULL,
+         "Sri Lanka local time at UTC midnight");
+  time_t localCalendarSeconds = static_cast<time_t>(localEpochSeconds);
+  const struct tm* localCalendar = gmtime(&localCalendarSeconds);
+  expect(localCalendar != nullptr && localCalendar->tm_year == 124 &&
+             localCalendar->tm_mon == 0 && localCalendar->tm_mday == 1 &&
+             localCalendar->tm_hour == 5 && localCalendar->tm_min == 30,
+         "Sri Lanka UTC midnight formats as 2024-01-01 05:30");
+  expect(HistoricalTime::calculateSriLankaDisplayEpochSeconds(
+             1704139200000ULL,
+             localEpochSeconds) &&
+             localEpochSeconds == 1704159000ULL,
+         "Sri Lanka local date crosses after UTC 20:00");
+  localCalendarSeconds = static_cast<time_t>(localEpochSeconds);
+  localCalendar = gmtime(&localCalendarSeconds);
+  expect(localCalendar != nullptr && localCalendar->tm_year == 124 &&
+             localCalendar->tm_mon == 0 && localCalendar->tm_mday == 2 &&
+             localCalendar->tm_hour == 1 && localCalendar->tm_min == 30,
+         "Sri Lanka conversion crosses to 2024-01-02 01:30");
+  expect(!HistoricalTime::calculateSriLankaDisplayEpochSeconds(
+             0U,
+             localEpochSeconds) &&
+             localEpochSeconds == 0U,
+         "invalid clock cannot produce local display time");
 
   if (failures == 0U) {
     printf("WallClockTypes host tests: PASS\n");
