@@ -24,6 +24,10 @@ class SessionLogger {
   bool isActive() const;
   SessionLoggerStatus getStatus() const;
 
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  SessionFlushDiagnostics getFlushDiagnostics() const;
+#endif
+
   // Read-only RAM-FIFO test support. Do not call these while the storage
   // worker is consuming records or while a retained-session clear runs.
   bool getRecordMetadata(uint32_t ordinal,
@@ -55,6 +59,11 @@ class SessionLogger {
   static SessionLoggerError mapStorageError(SessionStorageError error);
   void setError(SessionLoggerError error);
   void clearSessionCountersLocked();
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  void beginFlushDiagnostics(uint32_t recordsRequested);
+  void completeFlushDiagnostics(bool successful);
+  void noteFlushRecordWritten();
+#endif
 
   RamPacketFifo fifo_;
   SessionStorage* storage_ = nullptr;
@@ -75,8 +84,9 @@ class SessionLogger {
   uint32_t nextFlushDeadlineMs_ = 0;
   uint32_t bootId_ = 0;
   uint32_t producerInFlight_ = 0;
-  bool stoppingMetadataCommitted_ = false;
+  bool stoppingStateApplied_ = false;
   bool flushCycleActive_ = false;
+  bool storageCapacityReached_ = false;
   uint64_t validPacketsOffered_ = 0;
   uint64_t acceptedPacketCount_ = 0;
   uint64_t droppedPacketCount_ = 0;
@@ -86,5 +96,9 @@ class SessionLogger {
   uint64_t firstLogicalRecordIndex_ = 0;
   uint64_t lastLogicalRecordIndex_ = 0;
   bool hasRecords_ = false;
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  SessionFlushDiagnostics flushDiagnostics_{};
+  uint32_t erasedSegmentsAtFlushStart_ = 0U;
+#endif
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
 };

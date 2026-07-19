@@ -31,6 +31,7 @@ class RamPacketFifo {
     uint32_t capacity;
     uint32_t occupancy;
     uint32_t highWaterMark;
+    uint32_t consumerInFlight;
   };
 
   RamPacketFifo() = default;

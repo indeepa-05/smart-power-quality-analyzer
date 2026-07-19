@@ -9,8 +9,10 @@
 enum class SessionUiLoggerPhase : uint8_t {
   Idle = 0,
   Starting,
+  PreparingStorage,
   Active,
   Stopping,
+  Finalizing,
   Retained,
   Clearing,
   BusyOrError
@@ -43,6 +45,8 @@ struct SessionUiRequestContext {
   bool firebaseEnabled;
   bool syncInProgress;
   bool clearInProgress;
+  bool startRequestInProgress;
+  bool stopRequestInProgress;
 };
 
 struct SessionUiStorageUsage {
@@ -59,6 +63,54 @@ enum class SessionUiClearAction : uint8_t {
   AlreadyInProgress,
   NotArmed,
   Rejected
+};
+
+enum class SessionUiMessage : uint8_t {
+  Standby = 0,
+  Starting,
+  PreparingStorage,
+  Logging,
+  Stopping,
+  Draining,
+  Finalizing,
+  Finalized,
+  StorageFull,
+  Recovered,
+  StartFailed,
+  StopFailed,
+  WaitingForWifi,
+  Uploading,
+  Verifying,
+  Synced,
+  SyncFailed,
+  ClearConfirmation,
+  ClearUnsyncedConfirmation,
+  Clearing,
+  StorageCleared,
+  ClearFailed,
+  StorageError
+};
+
+struct SessionUiStatusContext {
+  SessionUiLoggerPhase loggerPhase;
+  bool backendError;
+  bool recoveredSession;
+  bool fifoPending;
+  bool storageCapacityReached;
+  bool synchronized;
+  bool clearConfirmationArmed;
+  bool clearConfirmationUnsynced;
+  bool clearInProgress;
+  bool clearCompleted;
+  bool clearSucceeded;
+  bool syncError;
+  bool syncInProgress;
+  bool syncVerifying;
+  bool wifiConnected;
+  bool startBackendRejected;
+  bool stopBackendRejected;
+  bool syncWifiRejected;
+  bool syncRejected;
 };
 
 class SessionUiClearConfirmation {
@@ -82,6 +134,7 @@ SessionUiRequestDecision evaluateStart(const SessionUiRequestContext& context);
 SessionUiRequestDecision evaluateStop(const SessionUiRequestContext& context);
 SessionUiRequestDecision evaluateSync(const SessionUiRequestContext& context);
 SessionUiRequestDecision evaluateClear(const SessionUiRequestContext& context);
+SessionUiMessage selectStatusMessage(const SessionUiStatusContext& context);
 SessionUiStorageUsage calculateStorageUsage(
     uint32_t capacity,
     uint64_t committedRetainedRecords,
@@ -98,29 +151,6 @@ SessionUiStorageUsage calculateStorageUsage(
 #include "SessionLogger.h"
 #include "SessionStorage.h"
 
-enum class SessionUiMessage : uint8_t {
-  Standby = 0,
-  Starting,
-  Logging,
-  Stopping,
-  Draining,
-  Finalized,
-  Recovered,
-  StartFailed,
-  StopFailed,
-  WaitingForWifi,
-  Uploading,
-  Verifying,
-  Synced,
-  SyncFailed,
-  ClearConfirmation,
-  ClearUnsyncedConfirmation,
-  Clearing,
-  StorageCleared,
-  ClearFailed,
-  StorageError
-};
-
 struct SessionUiSnapshot {
   bool attached;
   bool storageAvailable;
@@ -134,6 +164,11 @@ struct SessionUiSnapshot {
   bool clearInProgress;
   bool clearCompleted;
   bool clearSucceeded;
+  bool storageCapacityReached;
+  bool startAvailable;
+  bool stopAvailable;
+  bool syncAvailable;
+  bool clearAvailable;
   SessionLoggerState loggerState;
   PersistentSessionState persistentState;
   SessionSyncState syncState;
@@ -152,6 +187,9 @@ struct SessionUiSnapshot {
   uint64_t effectiveUsedRecords;
   uint64_t remainingRecords;
   uint32_t storageFilledPercent;
+  uint32_t preparationSectorsCompleted;
+  uint32_t preparationSectorsTotal;
+  uint32_t preparationPercent;
   uint64_t uploadedRecords;
   uint64_t droppedRecords;
 };
@@ -223,6 +261,8 @@ class SessionUiController {
       ClearConfirmationSource::None;
   bool clearConfirmationUnsynced_ = false;
   bool clearRequestIssued_ = false;
+  bool startRequestIssued_ = false;
+  bool stopRequestIssued_ = false;
   bool clearCompleted_ = false;
   bool clearSucceeded_ = false;
   SessionLoggerState clearArmLoggerState_ = SessionLoggerState::Disabled;

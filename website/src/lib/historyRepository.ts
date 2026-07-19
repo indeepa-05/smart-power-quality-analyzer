@@ -5,6 +5,7 @@ import {
   orderByChild,
   query,
   ref,
+  update,
   type Database,
   type Query,
 } from 'firebase/database'
@@ -20,9 +21,15 @@ import {
   parseHistoryIndex,
   HistoryValidationError,
 } from '../history/validation'
+import { invalidateSession } from '../history/sessionInvalidation'
 
 const SESSION_INDEX_PATH = `devices/${HISTORY_DEVICE_ID}/sessionIndex`
 const SESSION_DATA_PATH = `devices/${HISTORY_DEVICE_ID}/sessionData`
+
+export interface SessionDeletionPaths {
+  index: string
+  data: string
+}
 
 export const COMPLETED_HISTORY_QUERY = Object.freeze({
   orderByChild: 'state',
@@ -47,14 +54,22 @@ export class HistoryRepositoryError extends Error {
   }
 }
 
-function toRepositoryError(error: unknown): HistoryRepositoryError {
+function toRepositoryError(
+  error: unknown,
+  operation: 'read' | 'delete' = 'read',
+): HistoryRepositoryError {
   if (error instanceof HistoryRepositoryError) return error
   if (error instanceof FirebaseError) {
     const code = error.code.toLowerCase()
-    if (code.includes('permission-denied')) {
+    if (
+      code.includes('permission-denied') ||
+      code.includes('permission_denied')
+    ) {
       return new HistoryRepositoryError(
         'permission-denied',
-        'This account cannot read historical sessions.',
+        operation === 'delete'
+          ? 'This account is not authorized to delete historical sessions.'
+          : 'This account cannot read historical sessions.',
       )
     }
     if (code.startsWith('auth/')) {
@@ -76,7 +91,9 @@ function toRepositoryError(error: unknown): HistoryRepositoryError {
   }
   return new HistoryRepositoryError(
     'network',
-    'Historical data could not be read from Firebase.',
+    operation === 'delete'
+      ? 'The uploaded session could not be deleted from Firebase.'
+      : 'Historical data could not be read from Firebase.',
   )
 }
 
@@ -86,6 +103,28 @@ export function buildCompletedSessionIndexQuery(database: Database): Query {
     orderByChild(COMPLETED_HISTORY_QUERY.orderByChild),
     equalTo(COMPLETED_HISTORY_QUERY.equalTo),
   )
+}
+
+export function buildSessionDeletionPaths(
+  deviceId: string,
+  sessionKey: string,
+): SessionDeletionPaths {
+  if (deviceId !== HISTORY_DEVICE_ID) {
+    throw new HistoryRepositoryError(
+      'malformed-data',
+      'The device identifier is invalid.',
+    )
+  }
+  if (!isValidSessionKey(sessionKey)) {
+    throw new HistoryRepositoryError(
+      'malformed-data',
+      'The session key is invalid.',
+    )
+  }
+  return {
+    index: `sessionIndex/${sessionKey}`,
+    data: `sessionData/${sessionKey}`,
+  }
 }
 
 export class FirebaseHistoryRepository implements HistoryRepository {
@@ -174,6 +213,19 @@ export class FirebaseHistoryRepository implements HistoryRepository {
       return snapshot.val()
     } catch (error) {
       throw toRepositoryError(error)
+    }
+  }
+
+  async deleteSession(deviceId: string, sessionKey: string): Promise<void> {
+    const paths = buildSessionDeletionPaths(deviceId, sessionKey)
+    try {
+      await update(ref(this.requireDatabase(), `devices/${deviceId}`), {
+        [paths.index]: null,
+        [paths.data]: null,
+      })
+      invalidateSession(sessionKey)
+    } catch (error) {
+      throw toRepositoryError(error, 'delete')
     }
   }
 }

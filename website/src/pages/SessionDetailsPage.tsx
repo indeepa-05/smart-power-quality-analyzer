@@ -15,6 +15,7 @@ import type {
   HistoryRepository,
   SessionManifest,
 } from '../history/types'
+import { HISTORY_DEVICE_ID } from '../history/types'
 import {
   formatIsoTimestamp,
   formatLocalTimestamp,
@@ -26,6 +27,7 @@ import {
   SESSION_DETAIL_ACTIONS,
   sessionGraphsPath,
 } from '../history/sessionActions'
+import { subscribeToSessionInvalidation } from '../history/sessionInvalidation'
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(1)} GiB`
@@ -48,9 +50,11 @@ function triggerDownload(blob: Blob, fileName: string): void {
 export function SessionDetailsPage({
   repository,
   sessionKey,
+  onDeleted,
 }: {
   repository: HistoryRepository
   sessionKey: string
+  onDeleted?: (sessionKey: string) => void
 }) {
   const [manifest, setManifest] = useState<SessionManifest | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -60,6 +64,9 @@ export function SessionDetailsPage({
   const [exportNotice, setExportNotice] = useState<string | null>(null)
   const [integrity, setIntegrity] = useState<ExportIntegrityReport | null>(null)
   const [confirmWaveforms, setConfirmWaveforms] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const abortController = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -91,6 +98,18 @@ export function SessionDetailsPage({
   }, [repository, sessionKey])
 
   useEffect(() => () => abortController.current?.abort(), [])
+
+  useEffect(() => subscribeToSessionInvalidation(sessionKey, () => {
+    abortController.current?.abort()
+    abortController.current = null
+    setManifest(null)
+    setProgress(null)
+    setIntegrity(null)
+    setExportNotice(null)
+    setConfirmWaveforms(false)
+    setConfirmDelete(false)
+    setLoadError('This uploaded session no longer exists in cloud history.')
+  }), [sessionKey])
 
   async function startExport() {
     if (manifest === null || isExporting) return
@@ -134,6 +153,29 @@ export function SessionDetailsPage({
     setProgress((current) => current === null
       ? current
       : { ...current, cancellationRequested: true })
+  }
+
+  async function deleteUploadedSession(): Promise<void> {
+    if (manifest === null || isDeleting) return
+    if (repository.deleteSession === undefined) {
+      setDeleteError('Session deletion is unavailable in this data mode.')
+      return
+    }
+    setIsDeleting(true)
+    setDeleteError(null)
+    abortController.current?.abort()
+    try {
+      await repository.deleteSession(HISTORY_DEVICE_ID, sessionKey)
+      setProgress(null)
+      setIntegrity(null)
+      setExportNotice(null)
+      setExportError(null)
+      setIsDeleting(false)
+      onDeleted?.(sessionKey)
+    } catch (error) {
+      setDeleteError(historyErrorMessage(error))
+      setIsDeleting(false)
+    }
   }
 
   return (
@@ -298,6 +340,84 @@ export function SessionDetailsPage({
           </section>
 
           {integrity !== null && <ExportIntegrity report={integrity} />}
+
+          <section className="danger-zone" aria-labelledby="delete-session-title">
+            <div>
+              <p className="eyebrow">Cloud history management</p>
+              <h3 id="delete-session-title">Delete uploaded session</h3>
+              <p>
+                Permanently remove this session's manifest, index entry, and
+                uploaded chunks from Firebase. Physical-device data is not erased.
+              </p>
+            </div>
+            <button
+              className="danger-button"
+              type="button"
+              disabled={isDeleting}
+              onClick={() => {
+                setDeleteError(null)
+                setConfirmDelete(true)
+              }}
+            >
+              Delete Session
+            </button>
+
+            {confirmDelete && (
+              <div
+                className="delete-confirmation"
+                role="alertdialog"
+                aria-labelledby="delete-confirm-title"
+                aria-describedby="delete-confirm-description"
+              >
+                <h4 id="delete-confirm-title">Delete this uploaded session permanently?</h4>
+                <p id="delete-confirm-description">
+                  This removes the cloud copy only. Data retained on the physical
+                  device is not erased.
+                </p>
+                <dl className="delete-session-identity">
+                  <div><dt>Session ID</dt><dd>{manifest.sessionId.toString()}</dd></div>
+                  <div>
+                    <dt>Session start</dt>
+                    <dd>{manifest.sessionTimeValid && manifest.sessionStartEpochMs !== null
+                      ? formatLocalTimestamp(Number(manifest.sessionStartEpochMs))
+                      : 'Unavailable'}</dd>
+                  </div>
+                  <div>
+                    <dt>Session end</dt>
+                    <dd>{manifest.sessionEndTimeValid && manifest.sessionEndEpochMs !== null
+                      ? formatLocalTimestamp(Number(manifest.sessionEndEpochMs))
+                      : 'Unavailable'}</dd>
+                  </div>
+                  <div><dt>Retained records</dt><dd>{manifest.retainedCount.toLocaleString()}</dd></div>
+                </dl>
+                <div className="confirmation-actions">
+                  <button
+                    className="danger-button"
+                    type="button"
+                    disabled={isDeleting}
+                    onClick={() => void deleteUploadedSession()}
+                  >
+                    {isDeleting ? 'Deleting…' : 'Delete session'}
+                  </button>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={isDeleting}
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {deleteError !== null && (
+              <div className="message message-error" role="alert">
+                <span className="message-symbol" aria-hidden="true">!</span>
+                <span>{deleteError}</span>
+              </div>
+            )}
+          </section>
         </>
       )}
     </main>

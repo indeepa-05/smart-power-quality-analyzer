@@ -29,6 +29,7 @@ import {
   formatChunkKey,
 } from '../history/validation'
 import { SessionGraphsPage } from './SessionGraphsPage'
+import { invalidateSession } from '../history/sessionInvalidation'
 
 vi.mock('recharts', () => {
   function ChartContainer({ children }: { children?: ReactNode }) {
@@ -205,6 +206,39 @@ async function waitForSelectedLogicalIndex(
 }
 
 describe('historical session graph page', () => {
+  it('aborts in-flight graph work and releases graph state after session deletion', async () => {
+    const fixture = createDeterministicMockHistory()
+    let resolveChunk: ((value: unknown) => void) | null = null
+    const pendingChunk = new Promise<unknown>((resolve) => {
+      resolveChunk = resolve
+    })
+    const repository: HistoryRepository = {
+      mode: 'mock',
+      listCompletedSessions: () => Promise.resolve(fixture.list),
+      getManifest: () => Promise.resolve(fixture.manifest),
+      getChunk: () => pendingChunk,
+    }
+    const rendered = render(
+      <SessionGraphsPage repository={repository} sessionKey="s_42" />,
+    )
+    await screen.findByRole('heading', { name: 'Session 42' })
+    fireEvent.click(screen.getByRole('button', { name: 'Load Graph Data' }))
+    await screen.findByRole('button', { name: 'Cancel loading' })
+
+    act(() => invalidateSession('s_42'))
+    expect(await screen.findByText(
+      'This uploaded session no longer exists in cloud history.',
+    )).toBeTruthy()
+    expect(rendered.container.querySelector('[aria-labelledby="trend-title"]')).toBeNull()
+    expect(rendered.container.querySelector('.harmonic-panel')).toBeNull()
+
+    await act(async () => {
+      resolveChunk?.(fixture.chunks.get('000000'))
+      await pendingChunk
+    })
+    expect(rendered.container.querySelector('[aria-labelledby="trend-title"]')).toBeNull()
+  })
+
   it('keeps the graph page mounted and preserves scroll, focus, route, trend, and cache during packet selection', async () => {
     const fixture = createDeterministicMockHistory()
     let manifestReads = 0

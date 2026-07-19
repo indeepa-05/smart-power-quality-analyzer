@@ -43,6 +43,7 @@ import {
   isValidSessionKey,
   parseSessionManifest,
 } from '../history/validation'
+import { subscribeToSessionInvalidation } from '../history/sessionInvalidation'
 
 function isMetricChartPoint(value: unknown): value is TrendChartPoint {
   if (typeof value !== 'object' || value === null) return false
@@ -220,6 +221,26 @@ export function SessionGraphsPage({
     }
     chunkCache.current = null
   }, [])
+
+  useEffect(() => subscribeToSessionInvalidation(sessionKey, () => {
+    trendController.current?.abort()
+    packetController.current?.abort()
+    trendController.current = null
+    packetController.current = null
+    packetRequestGeneration.current += 1
+    if (packetRequestTimer.current !== null) {
+      window.clearTimeout(packetRequestTimer.current)
+      packetRequestTimer.current = null
+    }
+    chunkCache.current = null
+    setManifest(null)
+    setSummaries(null)
+    setSelectedPacket(null)
+    setTrendProgress(null)
+    setTrendNotice(null)
+    setPacketLoading(false)
+    setManifestError('This uploaded session no longer exists in cloud history.')
+  }), [sessionKey])
 
   async function startTrendLoad(): Promise<void> {
     if (manifest === null || trendController.current !== null) return

@@ -2,8 +2,11 @@
 
 #include <esp_err.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <string.h>
 
+#include "AcquisitionDiagnostics.h"
+#include "AcquisitionPolicy.h"
 #include "WallClockTypes.h"
 
 namespace {
@@ -16,6 +19,9 @@ constexpr char kPqlogLabel[] = "pqlog";
 constexpr uint32_t kExpectedAddress = 0x00400000U;
 constexpr uint64_t kExpectedEndAddress = 0x01000000ULL;
 
+static_assert(ACQUISITION_FLASH_ERASE_SLICE_BYTES == 0x1000U,
+              "Segment erases must remain bounded to one flash sector");
+
 bool hasMagic(const uint8_t* bytes,
               char first,
               char second,
@@ -25,15 +31,6 @@ bool hasMagic(const uint8_t* bytes,
          bytes[1] == static_cast<uint8_t>(second) &&
          bytes[2] == static_cast<uint8_t>(third) &&
          bytes[3] == static_cast<uint8_t>(fourth);
-}
-
-uint16_t countSetBits(uint16_t value) {
-  uint16_t count = 0U;
-  while (value != 0U) {
-    count = static_cast<uint16_t>(count + (value & 1U));
-    value = static_cast<uint16_t>(value >> 1U);
-  }
-  return count;
 }
 
 uint64_t maximum64(uint64_t left, uint64_t right) {
@@ -151,6 +148,8 @@ bool SessionStorage::begin() {
   status_.currentDataSegment = SESSION_INVALID_PHYSICAL_INDEX;
   status_.currentSlotInSegment = SESSION_INVALID_PHYSICAL_INDEX;
   status_.maximumRecords = SESSION_STORAGE_MAX_RECORDS;
+  status_.preparationSectorsTotal = kPreparationSectorCount;
+  status_.preparationSegmentsTotal = SESSION_STORAGE_DATA_SEGMENTS;
   status_.lastEspError = ESP_OK;
   status_.lastCodecError = FlashRecordCodecError::Ok;
   status_.lastFormatError = SessionStorageFormatError::Ok;
@@ -263,12 +262,105 @@ bool SessionStorage::isAvailable() const {
 bool SessionStorage::canStartNewSession() const {
   portENTER_CRITICAL(&mux_);
   const bool allowed = status_.available && !status_.prepared &&
+                       !status_.preparationInProgress &&
                        !status_.recoveryBlocked && !readerOpen_ &&
                        recoveryLocations_ != nullptr &&
                        recoveryRecordBuffer_ != nullptr &&
                        metadata_.state == PersistentSessionState::Empty;
   portEXIT_CRITICAL(&mux_);
   return allowed;
+}
+
+SessionStorageError SessionStorage::prepareEmptyDataArea() {
+  SemaphoreGuard operation(operationMutex_);
+  if (!operation.locked()) {
+    setError(SessionStorageError::AllocationFailed);
+    return SessionStorageError::AllocationFailed;
+  }
+
+  portENTER_CRITICAL(&mux_);
+  const bool allowed = status_.available && !status_.prepared &&
+                       !status_.recoveryBlocked && !readerOpen_ &&
+                       metadata_.state == PersistentSessionState::Empty;
+  if (allowed) {
+    status_.preparationInProgress = true;
+    status_.dataAreaPrepared = false;
+    status_.storageCapacityReached = false;
+    status_.preparationSectorsCompleted = 0U;
+    status_.preparationSectorsTotal = kPreparationSectorCount;
+    status_.preparationSegmentsCompleted = 0U;
+    status_.preparationSegmentsTotal = SESSION_STORAGE_DATA_SEGMENTS;
+    status_.lastError = SessionStorageError::None;
+  }
+  dataAreaPrepared_ = false;
+  portEXIT_CRITICAL(&mux_);
+  if (!allowed) {
+    setError(SessionStorageError::InvalidPersistentState);
+    return SessionStorageError::InvalidPersistentState;
+  }
+
+  // The Empty metadata state is the user's destructive authorization. Erase
+  // the data area once, before Active packet admission. After a power loss a
+  // later Start repeats preparation rather than trusting a partial erase.
+  for (uint16_t segment = 0U;
+       segment < SESSION_STORAGE_DATA_SEGMENTS;
+       ++segment) {
+    const uint32_t baseOffset = segmentOffset(segment);
+    if (!dataRangeValid(baseOffset, SESSION_STORAGE_SEGMENT_BYTES)) {
+      portENTER_CRITICAL(&mux_);
+      status_.preparationInProgress = false;
+      portEXIT_CRITICAL(&mux_);
+      setError(SessionStorageError::GeometryOutOfBounds);
+      return SessionStorageError::GeometryOutOfBounds;
+    }
+    for (uint32_t sector = 0U;
+         sector < kEraseSectorsPerSegment;
+         ++sector) {
+      const uint32_t sectorOffset =
+          baseOffset + sector * kEraseSectorBytes;
+      if (!dataRangeValid(sectorOffset, kEraseSectorBytes)) {
+        portENTER_CRITICAL(&mux_);
+        status_.preparationInProgress = false;
+        portEXIT_CRITICAL(&mux_);
+        setError(SessionStorageError::GeometryOutOfBounds);
+        return SessionStorageError::GeometryOutOfBounds;
+      }
+      const esp_err_t eraseResult = erasePartitionRange(
+          sectorOffset, kEraseSectorBytes);
+      if (eraseResult != ESP_OK) {
+        portENTER_CRITICAL(&mux_);
+        ++status_.flashEraseFailureCount;
+        status_.preparationInProgress = false;
+        portEXIT_CRITICAL(&mux_);
+        setError(SessionStorageError::FlashEraseFailed, eraseResult);
+        return SessionStorageError::FlashEraseFailed;
+      }
+      portENTER_CRITICAL(&mux_);
+      ++status_.preparationSectorsCompleted;
+      portEXIT_CRITICAL(&mux_);
+      vTaskDelay(ACQUISITION_FLASH_SERVICE_YIELD_TICKS);
+    }
+    portENTER_CRITICAL(&mux_);
+    ++status_.preparationSegmentsCompleted;
+    portEXIT_CRITICAL(&mux_);
+  }
+
+  segmentSummaryCount_ = 0U;
+  memset(segmentSummaries_, 0, sizeof(segmentSummaries_));
+  memset(segmentBootIds_, 0, sizeof(segmentBootIds_));
+  currentSegmentOpen_ = false;
+  segmentScanCorruption_ = false;
+  portENTER_CRITICAL(&mux_);
+  dataAreaPrepared_ = true;
+  status_.preparationInProgress = false;
+  status_.dataAreaPrepared = true;
+  status_.storageCapacityReached = false;
+  status_.validSegmentCount = 0U;
+  status_.erasedSegmentCount = 0U;
+  status_.lastError = SessionStorageError::None;
+  status_.lastEspError = ESP_OK;
+  portEXIT_CRITICAL(&mux_);
+  return SessionStorageError::None;
 }
 
 SessionStorageError SessionStorage::startNewSession(
@@ -297,6 +389,7 @@ SessionStorageError SessionStorage::startNewSession(
   const bool available = status_.available;
   const bool blocked = status_.recoveryBlocked;
   const bool prepared = status_.prepared;
+  const bool dataAreaPrepared = dataAreaPrepared_;
   const bool readerOpen = readerOpen_;
   const PersistentSessionMetadata previous = metadata_;
   portEXIT_CRITICAL(&mux_);
@@ -311,6 +404,10 @@ SessionStorageError SessionStorage::startNewSession(
   if (blocked) {
     setError(SessionStorageError::RecoveryBlocked);
     return SessionStorageError::RecoveryBlocked;
+  }
+  if (!dataAreaPrepared) {
+    setError(SessionStorageError::StoragePreparationRequired);
+    return SessionStorageError::StoragePreparationRequired;
   }
   if (prepared || readerOpen ||
       previous.state != PersistentSessionState::Empty) {
@@ -379,6 +476,8 @@ SessionStorageError SessionStorage::startNewSession(
   segmentScanCorruption_ = false;
   portENTER_CRITICAL(&mux_);
   status_.prepared = true;
+  status_.dataAreaPrepared = true;
+  status_.storageCapacityReached = false;
   status_.recoveryBlocked =
       recoveryLocations_ == nullptr || recoveryRecordBuffer_ == nullptr;
   status_.recoveryPerformed = false;
@@ -410,14 +509,15 @@ SessionStorageError SessionStorage::markStopping(
   }
   next.state = PersistentSessionState::Stopping;
   next.droppedRecordCount = droppedRecordCount;
-  const SessionStorageError result = commitMetadata(next);
-  if (result != SessionStorageError::None) {
-    pauseAfterFailure(result);
-    return result;
-  }
+  // Do not erase/program a metadata sector while acquisition is Active or
+  // Stopping. The last durable state remains Active, which the existing boot
+  // recovery path correctly treats as an interrupted session. Finalization
+  // commits the complete Stopped metadata only after admission and draining.
   portENTER_CRITICAL(&mux_);
+  metadata_ = next;
   status_.prepared = true;
   status_.stopDrainComplete = false;
+  applyMetadataToStatusLocked();
   portEXIT_CRITICAL(&mux_);
   return SessionStorageError::None;
 }
@@ -481,6 +581,8 @@ SessionStorageError SessionStorage::finalizeSession(
   }
   portENTER_CRITICAL(&mux_);
   status_.prepared = false;
+  dataAreaPrepared_ = false;
+  status_.dataAreaPrepared = false;
   status_.stopDrainComplete = true;
   applyMetadataToStatusLocked();
   portEXIT_CRITICAL(&mux_);
@@ -546,6 +648,10 @@ SessionStorageError SessionStorage::clearRetainedSession() {
   segmentScanCorruption_ = false;
   portENTER_CRITICAL(&mux_);
   status_.prepared = false;
+  dataAreaPrepared_ = false;
+  status_.dataAreaPrepared = false;
+  status_.preparationInProgress = false;
+  status_.storageCapacityReached = false;
   status_.recoveryBlocked =
       recoveryLocations_ == nullptr || recoveryRecordBuffer_ == nullptr;
   status_.recoveryPerformed = false;
@@ -657,6 +763,8 @@ SessionStorageError SessionStorage::rescanRetainedStorage() {
     status_.recoveryBlocked = false;
     status_.recoveryPerformed = true;
     status_.prepared = false;
+    dataAreaPrepared_ = false;
+    status_.dataAreaPrepared = false;
     portEXIT_CRITICAL(&mux_);
     return SessionStorageError::None;
   }
@@ -668,6 +776,8 @@ SessionStorageError SessionStorage::rescanRetainedStorage() {
     portENTER_CRITICAL(&mux_);
     status_.validSegmentCount = 0U;
     status_.prepared = false;
+    dataAreaPrepared_ = false;
+    status_.dataAreaPrepared = false;
     status_.recoveryBlocked = false;
     status_.recoveryPerformed = true;
     applyMetadataToStatusLocked();
@@ -680,6 +790,8 @@ SessionStorageError SessionStorage::rescanRetainedStorage() {
   portENTER_CRITICAL(&mux_);
   status_.recoveryPerformed = true;
   status_.prepared = false;
+  dataAreaPrepared_ = false;
+  status_.dataAreaPrepared = false;
   status_.recoveryBlocked =
       reconstruction != SessionStorageError::None;
   portEXIT_CRITICAL(&mux_);
@@ -740,6 +852,13 @@ SessionStorageError SessionStorage::appendRecord(
     pauseAfterFailure(SessionStorageError::LogicalIndexMismatch);
     return SessionStorageError::LogicalIndexMismatch;
   }
+  if (totalStoredRecords >= SESSION_STORAGE_MAX_RECORDS) {
+    portENTER_CRITICAL(&mux_);
+    status_.storageCapacityReached = true;
+    status_.lastError = SessionStorageError::StorageCapacityReached;
+    portEXIT_CRITICAL(&mux_);
+    return SessionStorageError::StorageCapacityReached;
+  }
   if (physicalSegment >= SESSION_STORAGE_DATA_SEGMENTS ||
       slot >= SESSION_STORAGE_RECORDS_PER_SEGMENT) {
     pauseAfterFailure(SessionStorageError::GeometryOutOfBounds);
@@ -786,17 +905,30 @@ SessionStorageError SessionStorage::appendRecord(
     return SessionStorageError::GeometryOutOfBounds;
   }
 
-  esp_err_t espResult = esp_partition_write(
-      partition_,
-      writeOffset,
-      encodedRecordBuffer,
-      FLASH_RECORD_COMMIT_OFFSET);
-  if (espResult != ESP_OK) {
-    portENTER_CRITICAL(&mux_);
-    ++status_.flashWriteFailureCount;
-    portEXIT_CRITICAL(&mux_);
-    pauseAfterFailure(SessionStorageError::FlashWriteFailed, espResult);
-    return SessionStorageError::FlashWriteFailed;
+  uint32_t recordBodyWritten = 0U;
+  while (recordBodyWritten < FLASH_RECORD_COMMIT_OFFSET) {
+    const uint32_t remaining =
+        FLASH_RECORD_COMMIT_OFFSET - recordBodyWritten;
+    const uint32_t writeBytes =
+        remaining < ACQUISITION_FLASH_WRITE_SLICE_BYTES
+            ? remaining
+            : ACQUISITION_FLASH_WRITE_SLICE_BYTES;
+    const esp_err_t bodyWriteResult = writePartitionRange(
+        writeOffset + recordBodyWritten,
+        encodedRecordBuffer + recordBodyWritten,
+        writeBytes);
+    if (bodyWriteResult != ESP_OK) {
+      portENTER_CRITICAL(&mux_);
+      ++status_.flashWriteFailureCount;
+      portEXIT_CRITICAL(&mux_);
+      pauseAfterFailure(
+          SessionStorageError::FlashWriteFailed, bodyWriteResult);
+      return SessionStorageError::FlashWriteFailed;
+    }
+    recordBodyWritten += writeBytes;
+    // Leave every partial record uncommitted while the UART path gets a
+    // scheduling opportunity between bounded flash program operations.
+    vTaskDelay(ACQUISITION_FLASH_SERVICE_YIELD_TICKS);
   }
 
   const uint32_t commitOffset = writeOffset + FLASH_RECORD_COMMIT_OFFSET;
@@ -804,8 +936,7 @@ SessionStorageError SessionStorage::appendRecord(
     pauseAfterFailure(SessionStorageError::GeometryOutOfBounds);
     return SessionStorageError::GeometryOutOfBounds;
   }
-  espResult = esp_partition_write(
-      partition_,
+  esp_err_t espResult = writePartitionRange(
       commitOffset,
       encodedRecordBuffer + FLASH_RECORD_COMMIT_OFFSET,
       4U);
@@ -1255,6 +1386,19 @@ SessionStorageStatus SessionStorage::getStatus() const {
   return snapshot;
 }
 
+void SessionStorage::resetIoDiagnostics() {
+  portENTER_CRITICAL(&mux_);
+  ioDiagnostics_ = SessionStorageIoDiagnostics{};
+  portEXIT_CRITICAL(&mux_);
+}
+
+SessionStorageIoDiagnostics SessionStorage::getIoDiagnostics() const {
+  portENTER_CRITICAL(&mux_);
+  const SessionStorageIoDiagnostics snapshot = ioDiagnostics_;
+  portEXIT_CRITICAL(&mux_);
+  return snapshot;
+}
+
 uint32_t SessionStorage::segmentOffset(uint16_t dataSegmentIndex) {
   return SESSION_STORAGE_RESERVED_BYTES +
          static_cast<uint32_t>(dataSegmentIndex) *
@@ -1310,6 +1454,57 @@ bool SessionStorage::recordRangeValid(uint16_t dataSegmentIndex,
   return offset >= start + SESSION_STORAGE_SEGMENT_HEADER_BYTES &&
          recordEnd <= start + SESSION_STORAGE_SEGMENT_BYTES &&
          dataRangeValid(offset, FLASH_RECORD_BYTES);
+}
+
+esp_err_t SessionStorage::erasePartitionRange(uint32_t offset,
+                                              uint32_t length) {
+  const AcquisitionFlashToken acquisitionToken =
+      AcquisitionDiagnostics::beginFlashOperation(
+          AcquisitionFlashOperation::Erase);
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  const int64_t startedUs = esp_timer_get_time();
+#endif
+  const esp_err_t result =
+      esp_partition_erase_range(partition_, offset, length);
+  AcquisitionDiagnostics::endFlashOperation(acquisitionToken);
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  const uint64_t durationUs = static_cast<uint64_t>(
+      esp_timer_get_time() - startedUs);
+  portENTER_CRITICAL(&mux_);
+  ++ioDiagnostics_.eraseOperationCount;
+  ioDiagnostics_.totalEraseDurationUs += durationUs;
+  if (durationUs > ioDiagnostics_.maximumEraseDurationUs) {
+    ioDiagnostics_.maximumEraseDurationUs = durationUs;
+  }
+  portEXIT_CRITICAL(&mux_);
+#endif
+  return result;
+}
+
+esp_err_t SessionStorage::writePartitionRange(uint32_t offset,
+                                              const void* source,
+                                              uint32_t length) {
+  const AcquisitionFlashToken acquisitionToken =
+      AcquisitionDiagnostics::beginFlashOperation(
+          AcquisitionFlashOperation::Write);
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  const int64_t startedUs = esp_timer_get_time();
+#endif
+  const esp_err_t result =
+      esp_partition_write(partition_, offset, source, length);
+  AcquisitionDiagnostics::endFlashOperation(acquisitionToken);
+#if SESSION_STORAGE_TEST_CONSOLE || SESSION_SYNC_TEST_CONSOLE
+  const uint64_t durationUs = static_cast<uint64_t>(
+      esp_timer_get_time() - startedUs);
+  portENTER_CRITICAL(&mux_);
+  ++ioDiagnostics_.writeOperationCount;
+  ioDiagnostics_.totalWriteDurationUs += durationUs;
+  if (durationUs > ioDiagnostics_.maximumWriteDurationUs) {
+    ioDiagnostics_.maximumWriteDurationUs = durationUs;
+  }
+  portEXIT_CRITICAL(&mux_);
+#endif
+  return result;
 }
 
 SessionStorageError SessionStorage::loadMetadataCopies(
@@ -1433,8 +1628,8 @@ SessionStorageError SessionStorage::commitMetadata(
     return SessionStorageError::GeometryOutOfBounds;
   }
 
-  uint8_t encoded[SESSION_METADATA_ENTRY_BYTES]{};
-  uint8_t readback[SESSION_METADATA_ENTRY_BYTES]{};
+  alignas(4) uint8_t encoded[SESSION_METADATA_ENTRY_BYTES]{};
+  alignas(4) uint8_t readback[SESSION_METADATA_ENTRY_BYTES]{};
   const SessionStorageFormatError encodeResult =
       SessionStorageFormats::encodeMetadata(
           encoded, sizeof(encoded), metadata);
@@ -1449,8 +1644,8 @@ SessionStorageError SessionStorage::commitMetadata(
     return SessionStorageError::MetadataEncodeFailed;
   }
 
-  esp_err_t espResult = esp_partition_erase_range(
-      partition_, targetOffset, SESSION_METADATA_SECTOR_BYTES);
+  esp_err_t espResult = erasePartitionRange(
+      targetOffset, SESSION_METADATA_SECTOR_BYTES);
   if (espResult != ESP_OK) {
     portENTER_CRITICAL(&mux_);
     ++status_.flashEraseFailureCount;
@@ -1473,8 +1668,12 @@ SessionStorageError SessionStorage::commitMetadata(
   }
   portEXIT_CRITICAL(&mux_);
 
-  espResult = esp_partition_write(
-      partition_, targetOffset, encoded, SESSION_METADATA_COMMIT_OFFSET);
+  // Yield before the small body/commit writes so UART reception can run
+  // between the metadata erase and subsequent flash-program operations.
+  vTaskDelay(ACQUISITION_FLASH_SERVICE_YIELD_TICKS);
+
+  espResult = writePartitionRange(
+      targetOffset, encoded, SESSION_METADATA_COMMIT_OFFSET);
   if (espResult != ESP_OK) {
     portENTER_CRITICAL(&mux_);
     ++status_.flashWriteFailureCount;
@@ -1482,8 +1681,8 @@ SessionStorageError SessionStorage::commitMetadata(
     setError(SessionStorageError::FlashWriteFailed, espResult);
     return SessionStorageError::FlashWriteFailed;
   }
-  espResult = esp_partition_write(
-      partition_,
+  vTaskDelay(ACQUISITION_FLASH_SERVICE_YIELD_TICKS);
+  espResult = writePartitionRange(
       targetOffset + SESSION_METADATA_COMMIT_OFFSET,
       encoded + SESSION_METADATA_COMMIT_OFFSET,
       4U);
@@ -1960,163 +2159,36 @@ SessionStorageError SessionStorage::openCurrentSegment(
   const uint16_t slot = metadata_.nextWriteSlot;
   const uint64_t segmentSequence = metadata_.nextSegmentSequence;
   const uint64_t sessionId = metadata_.sessionId;
-  const uint16_t oldestPhysicalSegment = metadata_.oldestPhysicalSegment;
-  const uint64_t retainedBeforeErase = metadata_.retainedRecordCount;
+  const uint64_t totalStoredRecords = metadata_.totalStoredRecords;
+  const bool dataAreaPrepared = dataAreaPrepared_;
   portEXIT_CRITICAL(&mux_);
   if (physicalSegment >= SESSION_STORAGE_DATA_SEGMENTS || slot != 0U ||
       segmentSequence == 0U || segmentSequence == UINT64_MAX) {
     pauseAfterFailure(SessionStorageError::GeometryOutOfBounds);
     return SessionStorageError::GeometryOutOfBounds;
   }
-
-  const int16_t victimIndex = findSummaryByPhysical(physicalSegment);
-  uint16_t victimRecordCount = 0U;
-  if (victimIndex >= 0) {
-    const StorageSegmentSummary& victim = segmentSummaries_[victimIndex];
-    if (victim.sessionId == sessionId) {
-      victimRecordCount = countSetBits(victim.validRecordMask);
-      if (victimRecordCount > 0U &&
-          oldestPhysicalSegment != physicalSegment) {
-        pauseAfterFailure(SessionStorageError::RecordGapOrCorruption);
-        return SessionStorageError::RecordGapOrCorruption;
-      }
-    }
+  if (!dataAreaPrepared) {
+    setError(SessionStorageError::StoragePreparationRequired);
+    return SessionStorageError::StoragePreparationRequired;
   }
-  if (victimRecordCount > retainedBeforeErase) {
-    pauseAfterFailure(SessionStorageError::RecordGapOrCorruption);
-    return SessionStorageError::RecordGapOrCorruption;
+  if (totalStoredRecords >= SESSION_STORAGE_MAX_RECORDS ||
+      findSummaryByPhysical(physicalSegment) >= 0) {
+    portENTER_CRITICAL(&mux_);
+    status_.storageCapacityReached = true;
+    status_.lastError = SessionStorageError::StorageCapacityReached;
+    portEXIT_CRITICAL(&mux_);
+    return SessionStorageError::StorageCapacityReached;
   }
 
-  const uint32_t eraseOffset = segmentOffset(physicalSegment);
-  if (!dataRangeValid(eraseOffset, SESSION_STORAGE_SEGMENT_BYTES) ||
-      eraseOffset % SESSION_STORAGE_SEGMENT_BYTES != 0U) {
+  // Every data sector was erased before packet admission. Opening a segment
+  // while Active therefore programs only its header. Reaching a physical
+  // segment already owned by this session is an explicit capacity stop; no
+  // circular erase is allowed while acquisition or draining is in progress.
+  const uint32_t segmentBaseOffset = segmentOffset(physicalSegment);
+  if (!dataRangeValid(segmentBaseOffset, SESSION_STORAGE_SEGMENT_BYTES) ||
+      segmentBaseOffset % SESSION_STORAGE_SEGMENT_BYTES != 0U) {
     pauseAfterFailure(SessionStorageError::GeometryOutOfBounds);
     return SessionStorageError::GeometryOutOfBounds;
-  }
-
-  for (uint32_t sector = 0U;
-       sector < kEraseSectorsPerSegment;
-       ++sector) {
-    const uint32_t sectorOffset =
-        eraseOffset + sector * kEraseSectorBytes;
-    if (!dataRangeValid(sectorOffset, kEraseSectorBytes)) {
-      pauseAfterFailure(SessionStorageError::GeometryOutOfBounds);
-      return SessionStorageError::GeometryOutOfBounds;
-    }
-    const esp_err_t eraseResult = esp_partition_erase_range(
-        partition_, sectorOffset, kEraseSectorBytes);
-    if (eraseResult != ESP_OK) {
-      portENTER_CRITICAL(&mux_);
-      ++status_.flashEraseFailureCount;
-      portEXIT_CRITICAL(&mux_);
-      pauseAfterFailure(SessionStorageError::FlashEraseFailed,
-                        eraseResult);
-      return SessionStorageError::FlashEraseFailed;
-    }
-
-    if (sector == 0U) {
-      // Erasing sector zero destroys the segment header, so every retained
-      // record attributed to this victim becomes unreachable immediately.
-      // Account and remove it before any later sector erase can fail.
-      if (victimIndex >= 0) {
-        removeSummaryAt(static_cast<uint16_t>(victimIndex));
-      }
-      const uint64_t retainedAfterErase =
-          retainedBeforeErase - victimRecordCount;
-      bool oldestFound = false;
-      uint16_t newOldestPhysical = SESSION_INVALID_PHYSICAL_INDEX;
-      uint16_t newOldestSlot = SESSION_INVALID_PHYSICAL_INDEX;
-      uint64_t newFirstLogical = 0U;
-      for (uint16_t summaryIndex = 0U;
-           !oldestFound && summaryIndex < segmentSummaryCount_;
-           ++summaryIndex) {
-        const StorageSegmentSummary& candidate =
-            segmentSummaries_[summaryIndex];
-        for (uint16_t candidateSlot = 0U;
-             candidateSlot < SESSION_STORAGE_RECORDS_PER_SEGMENT;
-             ++candidateSlot) {
-          if ((candidate.validRecordMask &
-               (1U << candidateSlot)) == 0U) {
-            continue;
-          }
-          if (!checkedAdd(candidate.firstLogicalRecordIndex,
-                          candidateSlot,
-                          newFirstLogical)) {
-            continue;
-          }
-          newOldestPhysical = candidate.physicalSegmentIndex;
-          newOldestSlot = candidateSlot;
-          oldestFound = true;
-          break;
-        }
-      }
-      const bool catalogInconsistent =
-          retainedAfterErase > 0U && !oldestFound;
-
-      portENTER_CRITICAL(&mux_);
-      metadata_.retainedRecordCount = retainedAfterErase;
-      metadata_.overwrittenRecordCount += victimRecordCount;
-      if (victimRecordCount > 0U) {
-        metadata_.flags |= SessionMetadataStorageTruncated;
-      }
-      if (retainedAfterErase == 0U) {
-        metadata_.oldestPhysicalSegment =
-            SESSION_INVALID_PHYSICAL_INDEX;
-        metadata_.oldestPhysicalSlot = SESSION_INVALID_PHYSICAL_INDEX;
-        metadata_.firstRetainedLogicalIndex = 0U;
-        metadata_.lastRetainedLogicalIndex = 0U;
-        metadata_.flags &= ~SessionMetadataHasRetainedRecords;
-      } else if (!catalogInconsistent) {
-        metadata_.oldestPhysicalSegment = newOldestPhysical;
-        metadata_.oldestPhysicalSlot = newOldestSlot;
-        metadata_.firstRetainedLogicalIndex = newFirstLogical;
-        metadata_.flags |= SessionMetadataHasRetainedRecords;
-      } else {
-        metadata_.oldestPhysicalSegment =
-            SESSION_INVALID_PHYSICAL_INDEX;
-        metadata_.oldestPhysicalSlot = SESSION_INVALID_PHYSICAL_INDEX;
-        metadata_.flags |= SessionMetadataCorruptionOrGap;
-      }
-      ++status_.erasedSegmentCount;
-      status_.validSegmentCount = segmentSummaryCount_;
-      applyMetadataToStatusLocked();
-      portEXIT_CRITICAL(&mux_);
-      if (catalogInconsistent) {
-        pauseAfterFailure(SessionStorageError::RecordGapOrCorruption);
-        return SessionStorageError::RecordGapOrCorruption;
-      }
-      if (retainedAfterErase > 0U) {
-        FlashRecordMetadata oldestMetadata{};
-        const SessionStorageError oldestRead = readValidatedRecord(
-            newOldestPhysical,
-            newOldestSlot,
-            recoveryRecordBuffer_,
-            oldestMetadata,
-            true);
-        if (oldestRead != SessionStorageError::None) {
-          const SessionStorageStatus failure = getStatus();
-          pauseAfterFailure(oldestRead,
-                            failure.lastEspError,
-                            failure.lastCodecError,
-                            failure.lastFormatError);
-          return oldestRead;
-        }
-        if (oldestMetadata.sessionId != sessionId ||
-            oldestMetadata.logicalRecordIndex != newFirstLogical) {
-          pauseAfterFailure(SessionStorageError::RecordGapOrCorruption);
-          return SessionStorageError::RecordGapOrCorruption;
-        }
-        portENTER_CRITICAL(&mux_);
-        metadata_.firstStm32Sequence = oldestMetadata.stm32Sequence;
-        applyMetadataToStatusLocked();
-        portEXIT_CRITICAL(&mux_);
-      } else {
-        portENTER_CRITICAL(&mux_);
-        metadata_.firstStm32Sequence = 0U;
-        portEXIT_CRITICAL(&mux_);
-      }
-    }
-    vTaskDelay(1);
   }
 
   SessionSegmentHeader header{};
@@ -2126,8 +2198,8 @@ SessionStorageError SessionStorage::openCurrentSegment(
   header.creationUptimeUs = creationUptimeUs;
   header.bootId = bootId;
   header.physicalSegmentIndex = physicalSegment;
-  uint8_t encoded[SESSION_SEGMENT_HEADER_BYTES]{};
-  uint8_t readback[SESSION_SEGMENT_HEADER_BYTES]{};
+  alignas(4) uint8_t encoded[SESSION_SEGMENT_HEADER_BYTES]{};
+  alignas(4) uint8_t readback[SESSION_SEGMENT_HEADER_BYTES]{};
   const SessionStorageFormatError encodeResult =
       SessionStorageFormats::encodeSegmentHeader(
           encoded, sizeof(encoded), header);
@@ -2142,11 +2214,8 @@ SessionStorageError SessionStorage::openCurrentSegment(
     return SessionStorageError::SegmentHeaderEncodeFailed;
   }
 
-  esp_err_t espResult = esp_partition_write(
-      partition_,
-      eraseOffset,
-      encoded,
-      SESSION_SEGMENT_HEADER_COMMIT_OFFSET);
+  esp_err_t espResult = writePartitionRange(
+      segmentBaseOffset, encoded, SESSION_SEGMENT_HEADER_COMMIT_OFFSET);
   if (espResult != ESP_OK) {
     portENTER_CRITICAL(&mux_);
     ++status_.flashWriteFailureCount;
@@ -2154,9 +2223,9 @@ SessionStorageError SessionStorage::openCurrentSegment(
     pauseAfterFailure(SessionStorageError::FlashWriteFailed, espResult);
     return SessionStorageError::FlashWriteFailed;
   }
-  espResult = esp_partition_write(
-      partition_,
-      eraseOffset + SESSION_SEGMENT_HEADER_COMMIT_OFFSET,
+  vTaskDelay(ACQUISITION_FLASH_SERVICE_YIELD_TICKS);
+  espResult = writePartitionRange(
+      segmentBaseOffset + SESSION_SEGMENT_HEADER_COMMIT_OFFSET,
       encoded + SESSION_SEGMENT_HEADER_COMMIT_OFFSET,
       4U);
   if (espResult != ESP_OK) {
@@ -2167,7 +2236,7 @@ SessionStorageError SessionStorage::openCurrentSegment(
     return SessionStorageError::CommitWriteFailed;
   }
   espResult = esp_partition_read(
-      partition_, eraseOffset, readback, sizeof(readback));
+      partition_, segmentBaseOffset, readback, sizeof(readback));
   if (espResult != ESP_OK) {
     portENTER_CRITICAL(&mux_);
     ++status_.flashReadFailureCount;
@@ -2348,6 +2417,9 @@ void SessionStorage::applyMetadataToStatusLocked() {
   status_.nextSegmentSequence = metadata_.nextSegmentSequence;
   status_.storageTruncated =
       (metadata_.flags & SessionMetadataStorageTruncated) != 0U;
+  status_.storageCapacityReached =
+      metadata_.retainedRecordCount >= SESSION_STORAGE_MAX_RECORDS &&
+      !status_.storageTruncated;
   status_.recoveredInterrupted =
       (metadata_.flags & SessionMetadataInterruptedRecovered) != 0U;
   status_.countersPartial =
@@ -2396,6 +2468,9 @@ void SessionStorage::pauseAfterFailure(
     SessionStorageFormatError formatError) {
   portENTER_CRITICAL(&mux_);
   status_.prepared = false;
+  dataAreaPrepared_ = false;
+  status_.dataAreaPrepared = false;
+  status_.preparationInProgress = false;
   if (metadata_.state == PersistentSessionState::Active ||
       metadata_.state == PersistentSessionState::Stopping) {
     metadata_.state = PersistentSessionState::ErrorIncomplete;

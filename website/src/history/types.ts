@@ -165,4 +165,5 @@ export interface HistoryRepository {
   listCompletedSessions(): Promise<HistoryListResult>
   getManifest(sessionKey: string): Promise<unknown>
   getChunk(sessionKey: string, chunkKey: string): Promise<unknown>
+  deleteSession?(deviceId: string, sessionKey: string): Promise<void>
 }

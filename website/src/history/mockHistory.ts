@@ -22,6 +22,7 @@ import {
   type SessionManifest,
 } from './types'
 import { calculateManifestCrc32c, formatChunkKey } from './validation'
+import { invalidateSession } from './sessionInvalidation'
 
 const MOCK_SESSION_ID = 42n
 const MOCK_SESSION_KEY = 's_42'
@@ -274,18 +275,29 @@ export function createDeterministicMockHistory(): DeterministicMockHistory {
 export class MockHistoryRepository implements HistoryRepository {
   readonly mode = 'mock' as const
   private readonly fixture = createDeterministicMockHistory()
+  private deleted = false
 
   async listCompletedSessions(): Promise<HistoryListResult> {
-    return Promise.resolve(this.fixture.list)
+    return Promise.resolve(this.deleted
+      ? { sessions: [], malformedEntries: [] }
+      : this.fixture.list)
   }
 
   async getManifest(sessionKey: string): Promise<unknown> {
-    if (sessionKey !== MOCK_SESSION_KEY) return Promise.resolve(null)
+    if (this.deleted || sessionKey !== MOCK_SESSION_KEY) return Promise.resolve(null)
     return Promise.resolve(this.fixture.manifest)
   }
 
   async getChunk(sessionKey: string, chunkKey: string): Promise<unknown> {
-    if (sessionKey !== MOCK_SESSION_KEY) return Promise.resolve(null)
+    if (this.deleted || sessionKey !== MOCK_SESSION_KEY) return Promise.resolve(null)
     return Promise.resolve(this.fixture.chunks.get(chunkKey) ?? null)
+  }
+
+  async deleteSession(deviceId: string, sessionKey: string): Promise<void> {
+    if (deviceId !== HISTORY_DEVICE_ID || sessionKey !== MOCK_SESSION_KEY) {
+      throw new Error('The mock session identifier is invalid.')
+    }
+    this.deleted = true
+    invalidateSession(sessionKey)
   }
 }
