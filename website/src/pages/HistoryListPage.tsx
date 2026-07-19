@@ -29,8 +29,10 @@ function SessionBadges({
 
 export function HistoryListPage({
   repository,
+  successNotice,
 }: {
   repository: HistoryRepository
+  successNotice?: string | null
 }) {
   const [result, setResult] = useState<HistoryListResult | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -68,6 +70,13 @@ export function HistoryListPage({
           <span className="badge badge-mock">Mock historical data</span>
         )}
       </section>
+
+      {successNotice !== null && successNotice !== undefined && (
+        <div className="message message-success history-success" role="status">
+          <span className="message-symbol" aria-hidden="true">✓</span>
+          <span>{successNotice}</span>
+        </div>
+      )}
 
       {result === null && error === null && (
         <HistoryStatePanel

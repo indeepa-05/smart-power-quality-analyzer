@@ -31,7 +31,7 @@ import { AppLink } from './components/AppLink'
 import { createHistoryRepository } from './history/repositoryFactory'
 import { HistoryListPage } from './pages/HistoryListPage'
 import { SessionDetailsPage } from './pages/SessionDetailsPage'
-import { useAppRoute } from './routing'
+import { navigateTo, useAppRoute } from './routing'
 
 const SessionGraphsPage = lazy(() => import('./pages/SessionGraphsPage').then(
   (module) => ({ default: module.SessionGraphsPage }),
@@ -605,11 +605,16 @@ function App() {
   const [user, setUser] = useState<User | null>(null)
   const [isAuthLoading, setIsAuthLoading] = useState(true)
   const [sessionError, setSessionError] = useState<string | null>(null)
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null)
   const route = useAppRoute()
   const historyRepository = useMemo(
     () => createHistoryRepository(database),
     [],
   )
+
+  useEffect(() => {
+    if (route.name !== 'history') setHistoryNotice(null)
+  }, [route.name])
 
   useEffect(() => {
     if (auth === null) {
@@ -655,12 +660,21 @@ function App() {
 
   let content: ReactNode
   if (route.name === 'history') {
-    content = <HistoryListPage repository={historyRepository} />
+    content = (
+      <HistoryListPage
+        repository={historyRepository}
+        successNotice={historyNotice}
+      />
+    )
   } else if (route.name === 'history-detail') {
     content = (
       <SessionDetailsPage
         repository={historyRepository}
         sessionKey={route.sessionKey}
+        onDeleted={(sessionKey) => {
+          setHistoryNotice(`Session ${sessionKey.slice(2)} was deleted from cloud history.`)
+          navigateTo('/history')
+        }}
       />
     )
   } else if (route.name === 'history-graphs') {
