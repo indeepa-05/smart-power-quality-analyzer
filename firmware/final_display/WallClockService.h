@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <time.h>
 #include <freertos/FreeRTOS.h>
 
 #include "WallClockTypes.h"
@@ -21,6 +22,7 @@ class WallClockService {
   void service();
   WallClockSnapshot capture(uint32_t bootId) const;
   WallClockServiceStatus getStatus() const;
+  bool readSriLankaLocalTime(struct tm& localTime) const;
 
  private:
   static bool readSystemUnixEpochMs(uint64_t& unixEpochMs);

@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_timer.h>
+#include <limits>
 #include <sys/time.h>
 #include <time.h>
 
@@ -109,6 +110,24 @@ WallClockServiceStatus WallClockService::getStatus() const {
         : nextRetryAtMs - nowMs;
   }
   return status;
+}
+
+bool WallClockService::readSriLankaLocalTime(struct tm& localTime) const {
+  uint64_t unixEpochMs = 0U;
+  uint64_t localEpochSeconds = 0U;
+  if (!readSystemUnixEpochMs(unixEpochMs) ||
+      !HistoricalTime::calculateSriLankaDisplayEpochSeconds(
+          unixEpochMs, localEpochSeconds) ||
+      localEpochSeconds >
+          static_cast<uint64_t>(std::numeric_limits<time_t>::max())) {
+    return false;
+  }
+
+  // Asia/Colombo is UTC+05:30 with no daylight-saving adjustment. Shift only
+  // this display copy of the epoch, then use the core's re-entrant UTC calendar
+  // conversion. The ESP32 system epoch and all historical anchors remain UTC.
+  const time_t displayEpoch = static_cast<time_t>(localEpochSeconds);
+  return gmtime_r(&displayEpoch, &localTime) != nullptr;
 }
 
 bool WallClockService::readSystemUnixEpochMs(uint64_t& unixEpochMs) {

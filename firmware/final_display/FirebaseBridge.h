@@ -38,6 +38,7 @@ class FirebaseBridge {
   bool requestSessionUpload();
   void cancelSessionUpload();
   SessionSyncStatus getSessionSyncStatus() const;
+  static const char* deviceId();
   bool isAuthenticated();
   int lastHttpStatus();
 
